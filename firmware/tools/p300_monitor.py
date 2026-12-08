@@ -36,7 +36,7 @@ from tools.p300_impedance import (
 )
 from tools.p300_impedance_quality import assess_impedance
 from tools.p300_live_contact import LiveContactAnalyzer
-from tools.p300_recording import CAPTURE_DIR, start_recording
+from tools.p300_recording import CAPTURE_DIR, JsonlWriter, start_recording
 from tools.p300_http_push import (
     HTTP_CHANNEL_MODES,
     HTTP_CHANNEL_MODE_SIX,

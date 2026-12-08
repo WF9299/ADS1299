@@ -1170,3 +1170,13 @@ ESP-IDF6.0.2 C5完整构建成功2.5.2，应用1072336字节、分区余66%，SH
 **用户**: 询问新版 CCA 界面上的 p 和 delta p 指什么。
 
 **Codex**: 核对 GUI 和检出逻辑。ρ 是该路当前窗口最高候选的 CCA 相关系数，Δρ 为第一名与第二名的 ρ 差值。默认两门限分别为 0.240 和 0.005，同一频率连续两窗达标才确认。用 18 Hz ρ=0.320、第二名 ρ=0.317 说明第一名虽超过绝对门限但 Δρ=0.003 时仍未检出。
+
+## 2026-12-08
+
+### 第227轮
+
+**用户**: 实时 CCA 和 Monitor 的记录默认存到 D:/Project/ADS1299EEG/ADS1299_TONG_V2_P/capture。按日期时间、手填被试和手填项目自动命名，直接开始记录，统一两端文件。
+
+**Codex**: 两程序新增「被试」「项目」输入和直接开始/停止记录。共享原始 EEG JSONL 写入，自动使用项目根 capture，格式 YYMMDD_HHMMSS_被试_项目.jsonl，如 261208_145422_zxy_18HZ.jsonl。可输入前导下划线，同秒重名使用原子独占创建并加 _02 等编号。CCA 在实时 HTTP 路径记录其收到的原始 EEG 批次，采样时间、Marker、物理通道掩码、VREF/PGA、BIAS 及特殊映射信息随文件保存，两个入口均能导入 CCA。测试覆盖无保存弹窗、命名碰撞、停止排空、两程序本机联动保存相同 2,000 个合成样本和 Marker/量程匹配，同一格式分别可以回放。53 项 Monitor、8 项 HTTP 接收、7 项 CCA、3 项新记录测试通过。
+
+**变更**: ADS1299 主仓库 firmware/tools/p300_recording.py、p300_monitor.py、firmware/tests/test_p300_recording.py、ssvep_realtime_test/receiver.py、cca_live/app.py 及两份 README。
