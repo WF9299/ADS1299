@@ -14,6 +14,7 @@ typedef struct {
     board_config_t board;
     uint32_t spi_clock_hz;
     uint8_t enabled_channel_mask;
+    uint16_t sample_rate_hz;
 } ads1299_config_t;
 
 typedef struct {
@@ -40,12 +41,16 @@ esp_err_t ads1299_set_bias_sensp_verified(uint8_t bias_mask);
 esp_err_t ads1299_gain_bits(uint8_t gain, uint8_t *bits);
 /* Caller must pause acquisition; on failure caller must restore or halt. */
 esp_err_t ads1299_set_gain_verified(uint8_t gain);
+uint8_t ads1299_rate_config1(uint16_t rate);
+esp_err_t ads1299_set_acquisition_config(uint16_t rate, uint8_t mask);
+esp_err_t ads1299_apply_internal_test_options(uint8_t frequency, uint8_t amplitude);
 esp_err_t ads1299_apply_normal_config(uint8_t bias_mask, uint8_t gain);
 esp_err_t ads1299_apply_internal_test_config(void);
 esp_err_t ads1299_apply_internal_short_config(void);
 esp_err_t ads1299_measure_leadoff(ads1299_leadoff_result_t *result);
 esp_err_t ads1299_configure_leadoff_dc(uint8_t channel_mask);
 esp_err_t ads1299_configure_leadoff_ac(uint8_t channel_mask);
+esp_err_t ads1299_configure_leadoff_ac_current(uint8_t channel_mask, uint8_t current_na);
 esp_err_t ads1299_read_leadoff_status(uint8_t channel_mask,
                                      ads1299_leadoff_result_t *result);
 esp_err_t ads1299_start_continuous(void);

@@ -8,6 +8,7 @@
 
 #include "eeg_acq.h"
 #include "esp_log.h"
+#include "esp_app_desc.h"
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -22,6 +23,7 @@
 #include "lwip/tcp.h"
 #include "p300_bias_state.h"
 #include "p300_gain_state.h"
+#include "p300_config_control.h"
 #include "p300_protocol.h"
 #include "p300_tx_control.h"
 #include "p300_tx_group.h"
@@ -110,6 +112,7 @@ static uint8_t s_dedup_next;
 static p300_clock_model_t s_clock;
 static pending_impedance_t s_impedance;
 static p300_impedance_result_t s_impedance_cache;
+static p300_impedance_request_t s_impedance_cache_request;
 static bool s_impedance_cache_valid;
 static pending_self_test_t s_self_test;
 static p300_self_test_result_t s_self_test_cache;
@@ -156,6 +159,10 @@ static int reply_packet(const struct sockaddr_in *source, socklen_t source_len,
     if (s_marker_sock < 0) return -1;
     return sendto(s_marker_sock,packet,length,0,(const struct sockaddr *)source,source_len);
 }
+
+static p300_cfg_state_t s_cfg_state;
+static struct sockaddr_in s_cfg_source;
+static socklen_t s_cfg_source_len;
 
 static uint32_t read_u32_be(const uint8_t *src)
 {
@@ -209,8 +216,9 @@ static void close_tcp_socket(void)
     p300_bias_state_cancel_pending(&s_bias_state);
     p300_gain_state_cancel_pending(&s_gain_state);
     p300_tx_control_state_cancel_pending(&s_tx_control_state);
+    s_cfg_state.pending = false;
     portEXIT_CRITICAL(&s_mux);
-    if (was_open && eeg_acq_get_config_id() == EEG_ACQ_CONFIG_INTERNAL_SHORT) {
+    if (was_open && eeg_acq_get_config_id() != EEG_ACQ_CONFIG_NORMAL) {
         s_restore_normal_requested = true;
     }
 }
@@ -324,20 +332,27 @@ static bool send_stream_config(void)
 {
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    char config[768] = {0};
+    char config[1536] = {0};
     const uint8_t tx_group_frames = active_tx_group_frames();
     const int length = snprintf(
         config, sizeof(config),
         "{\"type\":\"STREAM_CONFIG\",\"device_id\":\"P300_%02X%02X%02X%02X%02X%02X\","
-        "\"firmware_version\":\"2.3.0\",\"stream_id\":%" PRIu32 ",\"config_id\":%u,"
-        "\"sample_rate_hz\":%u,\"channel_mask\":255,\"vref_v\":4.5,\"pga_gain\":%u,\"gain_control\":true,\"gain_verified\":%s,"
+        "\"firmware_version\":\"%s\",\"stream_id\":%" PRIu32 ",\"config_id\":%u,"
+        "\"sample_rate_hz\":%u,\"channel_mask\":255,\"active_channel_mask\":%u,\"normal_sample_rate_hz\":%u,\"normal_channel_mask\":%u,\"normal_pga_gain\":%u,\"acquisition_control\":true,\"internal_signal_control\":true,\"acquisition_verified\":%s,\"test_frequency_code\":%u,\"test_amplitude_code\":%u,\"vref_v\":4.5,\"pga_gain\":%u,\"gain_control\":true,\"gain_verified\":%s,"
         "\"reference\":\"ADS1299 internal reference\",\"bias\":\"%s\","
-        "\"bias_mask\":%u,\"bias_verified\":%s,\"bias_power_control\":true,"
+        "\"bias_mask\":%u,\"bias_verified\":%s,\"bias_power_control\":true,\"impedance_quality_version\":2,\"impedance_evidence_version\":3,"
         "\"marker_codes\":{\"0\":\"none\",\"1\":\"p300\"},\"sync\":\"pc_four_timestamp\","
         "\"tx_group_frames\":%u,\"tx_group_period_ms\":%u}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], s_stream_id,
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], esp_app_get_description()->version, s_stream_id,
         (unsigned)eeg_acq_get_config_id(),
-        (unsigned)P300_SAMPLE_RATE_HZ,
+        (unsigned)eeg_acq_get_sample_rate(),
+        (unsigned)eeg_acq_get_active_mask(),
+        (unsigned)eeg_acq_get_normal_sample_rate(),
+        (unsigned)eeg_acq_get_normal_channel_mask(),
+        (unsigned)eeg_acq_get_normal_gain(),
+        eeg_acq_gain_is_verified() ? "true" : "false",
+        (unsigned)eeg_acq_get_test_frequency(),
+        (unsigned)eeg_acq_get_test_amplitude(),
         (unsigned)eeg_acq_get_gain(), eeg_acq_gain_is_verified() ? "true" : "false",
         !eeg_acq_normal_bias_is_verified() ? "unknown" :
             (eeg_acq_get_config_id() == EEG_ACQ_CONFIG_NORMAL &&
@@ -347,7 +362,7 @@ static bool send_stream_config(void)
         eeg_acq_normal_bias_is_verified() ? "true" : "false",
         (unsigned)tx_group_frames,
         (unsigned)(P300_EEG_BATCH_SAMPLES * 1000U *
-                   tx_group_frames / P300_SAMPLE_RATE_HZ));
+                   tx_group_frames / eeg_acq_get_sample_rate()));
     if (length <= 0 || length >= (int)sizeof(config)) {
         return false;
     }
@@ -463,7 +478,7 @@ static void send_impedance_result(const struct sockaddr_in *source,
     if (cached) {
         reply.flags |= P300_IMPEDANCE_FLAG_CACHED;
     }
-    uint8_t packet[P300_IMPEDANCE_RESULT_BYTES];
+    uint8_t packet[P300_IMPEDANCE_EVIDENCE_RESULT_BYTES];
     const size_t length = p300_build_impedance_result(&reply, packet, sizeof(packet));
     const int sent = reply_packet(source, source_len, packet, length);
     portENTER_CRITICAL(&s_mux);
@@ -624,16 +639,101 @@ static void send_tx_control_result(const struct sockaddr_in *source,
     portEXIT_CRITICAL(&s_mux);
 }
 
+static void clear_batch_fifo(void);
+
+static p300_cfg_result_t cfg_snapshot(uint32_t request_id)
+{
+    const uint8_t id = eeg_acq_get_config_id();
+    uint8_t mode = 0;
+    if (id == EEG_ACQ_CONFIG_INTERNAL_SHORT) mode = 4;
+    else if (id == EEG_ACQ_CONFIG_INTERNAL_TEST)
+        mode = eeg_acq_get_test_frequency() == 0 ? 1 : (eeg_acq_get_test_frequency() == 1 ? 2 : 3);
+    const bool verified = !s_ads_fault && eeg_acq_gain_is_verified() &&
+        (id != EEG_ACQ_CONFIG_NORMAL || eeg_acq_normal_bias_is_verified());
+    const p300_cfg_result_t r = {.request_id=request_id, .status=s_ads_fault?P300_CFG_RESTORE_FAILED:P300_CFG_OK,
+        .mode=mode, .flags=verified?P300_CFG_VERIFIED:0, .stream_id=verified?s_stream_id:0,
+        .rate=eeg_acq_get_sample_rate(), .mask=eeg_acq_get_active_mask(),
+        .normal_rate=eeg_acq_get_normal_sample_rate(), .normal_mask=eeg_acq_get_normal_channel_mask(),
+        .normal_gain=eeg_acq_get_normal_gain(), .normal_bias=eeg_acq_get_normal_bias_mask(),
+        .config_id=id, .gain=eeg_acq_get_gain(), .amplitude=eeg_acq_get_test_amplitude()};
+    return r;
+}
+
+static void send_cfg_result(const struct sockaddr_in *source, socklen_t len, const p300_cfg_result_t *r)
+{
+    uint8_t packet[P300_CFG_RESULT_BYTES];
+    const size_t n=p300_cfg_build(r,packet,sizeof(packet));
+    reply_packet(source,len,packet,n);
+}
+
+static void handle_cfg_request(const uint8_t *packet, size_t n,
+    const struct sockaddr_in *source, socklen_t len)
+{
+    p300_cfg_request_t r={0}; const int parsed=p300_cfg_parse(packet,n,&r);
+    if (!parsed) return;
+    p300_cfg_result_t actual=cfg_snapshot(r.request_id), reply=actual;
+    const bool authorized = source_is_tcp_target(source) &&
+        (data_connected() || (s_cfg_state.cache_valid && s_cfg_state.cache_request.request_id==r.request_id));
+    if (parsed==1) {
+        reply.status=authorized?P300_CFG_INVALID:P300_CFG_NO_STREAM;
+        send_cfg_result(source,len,&reply); return;
+    }
+    portENTER_CRITICAL(&s_mux);
+    bool busy=s_impedance.pending || s_impedance.active || s_self_test.pending || s_self_test.active ||
+        s_bias_state.pending || s_bias_state.active || s_gain_state.pending || s_gain_state.active ||
+        s_tx_control_state.pending || s_tx_control_state.active || eeg_acq_is_settling();
+    if (r.operation && r.mode<4 && actual.mode!=0) busy=true;
+    const int action=p300_cfg_handle(&s_cfg_state,&r,authorized,busy,&actual,&reply);
+    if (action) { s_cfg_source=*source; s_cfg_source_len=len; }
+    portEXIT_CRITICAL(&s_mux);
+    if (!action) send_cfg_result(source,len,&reply);
+}
+
+static bool run_pending_cfg(void)
+{
+    p300_cfg_request_t r; struct sockaddr_in source; socklen_t source_len;
+    portENTER_CRITICAL(&s_mux);
+    bool taken=p300_cfg_take(&s_cfg_state,&r);
+    source=s_cfg_source; source_len=s_cfg_source_len;
+    portEXIT_CRITICAL(&s_mux);
+    if (!taken) return false;
+    flush_tx_group(); clear_batch_fifo();
+    uint8_t status;
+    if (!r.mode) {
+        status=(uint8_t)eeg_acq_set_acquisition(r.rate,r.mask);
+    } else {
+        eeg_acq_mode_switch_status_t result;
+        if (r.mode==4) result=eeg_acq_set_config_id(EEG_ACQ_CONFIG_NORMAL);
+        else result=eeg_acq_set_internal_test(r.mode==1?0:(r.mode==2?1:3),r.amplitude);
+        switch (result) {
+        case EEG_ACQ_MODE_SWITCH_OK: status=P300_CFG_OK; break;
+        case EEG_ACQ_MODE_SWITCH_INVALID_REQUEST: status=P300_CFG_INVALID; break;
+        case EEG_ACQ_MODE_SWITCH_RESTORE_FAILED: status=P300_CFG_RESTORE_FAILED; break;
+        default: status=P300_CFG_APPLY_FAILED; break;
+        }
+    }
+    if (status==P300_CFG_OK || status==P300_CFG_APPLY_FAILED) renew_stream_id();
+    if (status==P300_CFG_RESTORE_FAILED) { s_ads_fault=true; s_fault_recovery_exhausted=true; }
+    p300_cfg_result_t reply=cfg_snapshot(r.request_id);
+    reply.status=status; reply.operation=r.operation; reply.flags|=P300_CFG_CHANGED;
+    portENTER_CRITICAL(&s_mux); p300_cfg_complete(&s_cfg_state,&reply); portEXIT_CRITICAL(&s_mux);
+    send_cfg_result(&source,source_len,&reply);
+    if (status!=P300_CFG_INVALID && status!=P300_CFG_BUSY) {
+        if (s_wifi_mode) { close_tcp_socket(); s_restore_normal_requested=false; }
+        else s_serial_connected=false;
+    }
+    return true;
+}
+
 static bool control_blocks_markers(void)
 {
     bool blocked;
     portENTER_CRITICAL(&s_mux);
-    blocked = s_impedance.active || s_self_test.active || s_self_test.pending ||
-              s_bias_state.pending || s_bias_state.active ||
+    blocked = s_cfg_state.pending || s_cfg_state.active || s_impedance.active || s_self_test.active || s_self_test.pending || s_bias_state.pending || s_bias_state.active ||
               s_gain_state.pending || s_gain_state.active;
     portEXIT_CRITICAL(&s_mux);
     return blocked || s_ads_fault || eeg_acq_is_settling() ||
-           eeg_acq_get_config_id() == EEG_ACQ_CONFIG_INTERNAL_SHORT;
+           eeg_acq_get_config_id() != EEG_ACQ_CONFIG_NORMAL;
 }
 
 static bool dedup_lookup(uint32_t event_id, marker_dedup_t *result)
@@ -801,7 +901,7 @@ static void handle_bias_control_request(const uint8_t *packet,
         s_bias_state.normal_mask = eeg_acq_get_normal_bias_mask();
         s_bias_state.verified = eeg_acq_normal_bias_is_verified();
     }
-    const bool control_busy = s_gain_state.pending || s_gain_state.active ||
+    const bool control_busy = s_cfg_state.pending || s_cfg_state.active || s_gain_state.pending || s_gain_state.active ||
                               s_impedance.active || s_impedance.pending ||
                               s_self_test.active || s_self_test.pending ||
                               s_tx_control_state.pending ||
@@ -854,7 +954,7 @@ static void handle_gain_control_request(const uint8_t *packet,
             eeg_acq_get_config_id() == EEG_ACQ_CONFIG_NORMAL &&
             !s_impedance.active && !s_self_test.active;
     }
-    const bool control_busy = s_bias_state.pending || s_bias_state.active ||
+    const bool control_busy = s_cfg_state.pending || s_cfg_state.active || s_bias_state.pending || s_bias_state.active ||
                               s_impedance.active || s_impedance.pending ||
                               s_self_test.active || s_self_test.pending ||
                               s_tx_control_state.pending ||
@@ -902,10 +1002,10 @@ static void handle_tx_control_request(const uint8_t *packet,
     bool cached = false;
     p300_tx_action_t action;
     portENTER_CRITICAL(&s_mux);
-    const bool control_busy =
+    const bool control_busy = s_cfg_state.pending || s_cfg_state.active ||
         s_impedance.active || s_impedance.pending ||
         s_self_test.active || s_self_test.pending ||
-        s_bias_state.pending || s_bias_state.active ||
+        s_cfg_state.pending || s_cfg_state.active || s_bias_state.pending || s_bias_state.active ||
               s_gain_state.pending || s_gain_state.active ||
         s_ads_fault || eeg_acq_is_settling();
     action = p300_tx_control_state_handle(
@@ -923,65 +1023,43 @@ static void handle_tx_control_request(const uint8_t *packet,
     }
 }
 
-static void handle_impedance_request(const uint8_t *packet,
-                                     size_t packet_size,
-                                     const struct sockaddr_in *source,
-                                     socklen_t source_len)
+
+static void handle_impedance_request(const uint8_t *packet, size_t packet_size,
+                                     const struct sockaddr_in *source, socklen_t source_len)
 {
     p300_impedance_request_t request = {0};
-    const p300_impedance_parse_status_t parse_status =
-        p300_parse_impedance_request(packet, packet_size, &request);
-    if (parse_status == P300_IMPEDANCE_PARSE_DROP) {
-        return;
+    const p300_impedance_parse_status_t parsed=p300_parse_impedance_request(packet,packet_size,&request);
+    if(parsed==P300_IMPEDANCE_PARSE_DROP) return;
+    bool send=false,cached=false;
+    p300_impedance_result_t reply=impedance_status_result(request.request_id,P300_IMPEDANCE_STATUS_INVALID_REQUEST);
+    reply.version=request.version; reply.profile=request.profile;
+    if(parsed==P300_IMPEDANCE_PARSE_INVALID) {
+        send_impedance_result(source,source_len,&reply,false); return;
     }
-    if (parse_status == P300_IMPEDANCE_PARSE_INVALID) {
-        const p300_impedance_result_t invalid = impedance_status_result(
-            request.request_id, P300_IMPEDANCE_STATUS_INVALID_REQUEST);
-        send_impedance_result(source, source_len, &invalid, false);
-        return;
-    }
-
-    bool send_busy = false;
-    bool send_cached = false;
-    p300_impedance_result_t immediate = {0};
     portENTER_CRITICAL(&s_mux);
     s_stats.impedance_requests++;
-    if (s_impedance.active || s_impedance.pending) {
-        if (s_impedance.request.request_id == request.request_id) {
-            s_impedance.source = *source;
-            s_impedance.source_len = source_len;
-        } else {
-            immediate = impedance_status_result(request.request_id,
-                                                P300_IMPEDANCE_STATUS_BUSY);
-            send_busy = true;
-        }
-    } else if (s_self_test.active || s_self_test.pending || s_ads_fault ||
-               s_bias_state.pending || s_bias_state.active ||
-              s_gain_state.pending || s_gain_state.active ||
-               s_tx_control_state.pending || s_tx_control_state.active ||
-               eeg_acq_is_settling() ||
-               eeg_acq_get_config_id() != EEG_ACQ_CONFIG_NORMAL) {
-        immediate = impedance_status_result(request.request_id,
-                                            P300_IMPEDANCE_STATUS_BUSY);
-        send_busy = true;
-    } else if (s_impedance_cache_valid &&
-               s_impedance_cache.request_id == request.request_id) {
-        immediate = s_impedance_cache;
-        send_cached = true;
-    } else {
-        s_impedance.pending = true;
-        s_impedance.request = request;
-        s_impedance.received_us = esp_timer_get_time();
-        s_impedance.source = *source;
-        s_impedance.source_len = source_len;
+    if(s_impedance.active || s_impedance.pending) {
+        if(s_impedance.request.request_id==request.request_id) {
+            if(s_impedance.request.version!=request.version ||
+               s_impedance.request.channel_mask!=request.channel_mask ||
+               s_impedance.request.profile!=request.profile) send=true;
+            else {s_impedance.source=*source;s_impedance.source_len=source_len;}
+        } else {reply.status=P300_IMPEDANCE_STATUS_BUSY;send=true;}
+    } else if(s_impedance_cache_valid && s_impedance_cache.request_id==request.request_id) {
+        if(s_impedance_cache.version==request.version &&
+           s_impedance_cache_request.channel_mask==request.channel_mask &&
+           s_impedance_cache.profile==request.profile) {reply=s_impedance_cache;send=true;cached=true;}
+        else send=true;
+    } else if(s_cfg_state.pending || s_cfg_state.active || s_self_test.active || s_self_test.pending || s_ads_fault ||
+              s_bias_state.pending || s_bias_state.active || s_gain_state.pending || s_gain_state.active ||
+              s_tx_control_state.pending || s_tx_control_state.active || eeg_acq_is_settling() ||
+              eeg_acq_get_config_id()!=EEG_ACQ_CONFIG_NORMAL) {reply.status=P300_IMPEDANCE_STATUS_BUSY;send=true;}
+    else {
+        s_impedance.pending=true;s_impedance.request=request;
+        s_impedance.received_us=esp_timer_get_time();s_impedance.source=*source;s_impedance.source_len=source_len;
     }
     portEXIT_CRITICAL(&s_mux);
-
-    if (send_busy) {
-        send_impedance_result(source, source_len, &immediate, false);
-    } else if (send_cached) {
-        send_impedance_result(source, source_len, &immediate, true);
-    }
+    if(send) send_impedance_result(source,source_len,&reply,cached);
 }
 
 static bool take_impedance_request(int64_t now_us, pending_impedance_t *request)
@@ -1015,7 +1093,10 @@ static p300_impedance_result_t run_impedance_measurement(const pending_impedance
     p300_impedance_result_t result = impedance_status_result(
         request->request.request_id, P300_IMPEDANCE_STATUS_INTERNAL_ERROR);
     eeg_acq_impedance_result_t measured = {0};
-    const esp_err_t err = eeg_acq_measure_impedance(request->request.channel_mask, &measured);
+    result.version=request->request.version;
+    result.profile=request->request.profile;
+    const esp_err_t err = eeg_acq_measure_impedance_version(request->request.channel_mask,
+                                request->request.profile, result.version, &measured);
     if (err != ESP_OK) {
         result.status = err == ESP_ERR_INVALID_ARG ? P300_IMPEDANCE_STATUS_INVALID_REQUEST
                                                    : P300_IMPEDANCE_STATUS_INTERNAL_ERROR;
@@ -1032,6 +1113,24 @@ static p300_impedance_result_t run_impedance_measurement(const pending_impedance
     memcpy(result.excitation_nv_peak, measured.excitation_nv_peak,
            sizeof(result.excitation_nv_peak));
 
+    memcpy(result.dc_samples, measured.dc_samples, sizeof(result.dc_samples));
+    result.fitted_mask=measured.fitted_mask; result.recheck_mask=measured.recheck_mask;
+    result.diagnostic_bias_mask=measured.diagnostic_bias_mask; result.group_uncertain=measured.group_uncertain;
+    result.common_mask=measured.common_mask; result.quick_valid_mask=measured.quick_valid_mask;
+    result.observed_mask=measured.observed_mask;
+    memcpy(result.witness_mask, measured.witness_mask, sizeof(result.witness_mask));
+    memcpy(result.witness_peak_nv, measured.witness_peak_nv, sizeof(result.witness_peak_nv));
+    result.valid_mask=measured.valid_mask;
+    result.clipped_mask=measured.clipped_mask;
+    result.frequency_millihz=measured.frequency_millihz;
+    result.mains_millihz=measured.mains_millihz;
+    memcpy(result.reasons,measured.reasons,sizeof(result.reasons));
+    memcpy(result.stability_permille,measured.stability_permille,sizeof(result.stability_permille));
+    memcpy(result.uncertainty_permille,measured.uncertainty_permille,sizeof(result.uncertainty_permille));
+    memcpy(result.noise_nv,measured.noise_nv,sizeof(result.noise_nv));
+    memcpy(result.low_excitation_nv,measured.low_excitation_nv,sizeof(result.low_excitation_nv));
+    memcpy(result.enhanced,measured.enhanced,sizeof(result.enhanced));
+
     if (measured.tested_mask != 0U &&
         measured.status != EEG_ACQ_IMPEDANCE_STATUS_RESTORE_FAILED) {
         renew_stream_id();
@@ -1043,7 +1142,12 @@ static void complete_impedance_request(const pending_impedance_t *request,
                                        const p300_impedance_result_t *result)
 {
     portENTER_CRITICAL(&s_mux);
+    if (result->status == P300_IMPEDANCE_STATUS_RESTORE_FAILED) {
+        s_ads_fault = true;
+        s_fault_recovery_exhausted = true;
+    }
     s_impedance_cache = *result;
+    s_impedance_cache_request = request->request;
     s_impedance_cache_valid = true;
     s_impedance.active = false;
     s_stats.impedance_active = 0;
@@ -1103,7 +1207,7 @@ static void handle_self_test_request(const uint8_t *packet,
         immediate = s_self_test_cache;
         send_cached = true;
     } else if (s_impedance.active || s_impedance.pending || s_ads_fault ||
-               s_bias_state.pending || s_bias_state.active ||
+               s_cfg_state.pending || s_cfg_state.active || s_bias_state.pending || s_bias_state.active ||
               s_gain_state.pending || s_gain_state.active ||
                s_tx_control_state.pending || s_tx_control_state.active ||
                eeg_acq_is_settling()) {
@@ -1146,7 +1250,7 @@ static bool take_bias_request(active_bias_request_t *request)
 {
     bool ready = false;
     portENTER_CRITICAL(&s_mux);
-    if (!s_impedance.active && !s_impedance.pending &&
+    if (!s_cfg_state.pending && !s_cfg_state.active && !s_impedance.active && !s_impedance.pending &&
         !s_self_test.active && !s_self_test.pending && !s_ads_fault &&
         !s_tx_control_state.pending && !s_tx_control_state.active &&
         !s_gain_state.pending && !s_gain_state.active &&
@@ -1163,7 +1267,7 @@ static bool take_gain_request(active_gain_request_t *request)
 {
     bool ready = false;
     portENTER_CRITICAL(&s_mux);
-    if (!s_impedance.active && !s_impedance.pending &&
+    if (!s_cfg_state.pending && !s_cfg_state.active && !s_impedance.active && !s_impedance.pending &&
         !s_self_test.active && !s_self_test.pending && !s_ads_fault &&
         !s_tx_control_state.pending && !s_tx_control_state.active &&
         !s_bias_state.pending && !s_bias_state.active &&
@@ -1180,7 +1284,7 @@ static bool take_tx_control_request(active_tx_request_t *request)
 {
     bool ready = false;
     portENTER_CRITICAL(&s_mux);
-    if (!s_impedance.active && !s_impedance.pending &&
+    if (!s_cfg_state.pending && !s_cfg_state.active && !s_impedance.active && !s_impedance.pending &&
         !s_self_test.active && !s_self_test.pending &&
         !s_bias_state.pending && !s_bias_state.active &&
         !s_gain_state.pending && !s_gain_state.active &&
@@ -1429,8 +1533,10 @@ static void restore_normal_after_disconnect(void)
 static void dispatch_control(const uint8_t *packet, size_t received,
                              const struct sockaddr_in *source, socklen_t source_len)
 {
-    if (received<4 || packet[0]!=0xa5 || packet[1]!=0x51 || packet[2]!=1 ||
+    if (received<4 || packet[0]!=0xa5 || packet[1]!=0x51 ||
+        (packet[2]!=1 && !((packet[2]==2 || packet[2]==3) && packet[3]==P300_UDP_TYPE_IMPEDANCE_REQUEST)) ||
         !source_is_tcp_target(source)) return;
+    if (packet[3]==P300_CFG_REQUEST) { handle_cfg_request(packet,received,source,source_len); return; }
     if (packet[3]==P300_UDP_TYPE_SYNC_REQ && received==16) {
         uint8_t reply[P300_SYNC_REPLY_BYTES];
         uint64_t t2=esp_timer_get_time();
@@ -1510,6 +1616,8 @@ static void stream_task(void *arg)
     p300_batch_t building = {0};
     uint8_t building_count = 0;
     int64_t last_connect_us = 0;
+    int64_t diagnostic_offline_since = 0;
+    uint32_t wifi_link_epoch = native_wifi_link_epoch();
     while (!s_stop_requested) {
         const int64_t loop_now_us = esp_timer_get_time();
         if (s_requested_mode>=0) {
@@ -1525,6 +1633,24 @@ static void stream_task(void *arg)
             s_serial_paused=false;
             renew_stream_id(); s_serial_config_stream=0; s_requested_mode=-1;
         }
+        const uint32_t link_epoch = native_wifi_link_epoch();
+        if (s_wifi_mode && link_epoch != wifi_link_epoch) {
+            close_tcp_socket();
+            clear_batch_fifo();
+            memset(&building, 0, sizeof(building));
+            building_count = 0;
+            portENTER_CRITICAL(&s_mux);
+            memset(&s_pending, 0, sizeof(s_pending));
+            memset(&s_dedup, 0, sizeof(s_dedup));
+            memset(&s_clock, 0, sizeof(s_clock));
+            s_clock_last_update_us = 0;
+            s_unix_ready = false;
+            s_pending_unix = 0;
+            portEXIT_CRITICAL(&s_mux);
+            renew_stream_id();
+            last_connect_us = 0;
+        }
+        wifi_link_epoch = link_epoch;
         bool serial_alive=uart_link_active();
         if (!s_wifi_mode && s_serial_connected && (!serial_alive || s_serial_generation!=uart_link_generation())) {
             s_serial_connected=false; s_unix_ready=false; clear_batch_fifo();
@@ -1536,6 +1662,11 @@ static void stream_task(void *arg)
         if (p300_tx_group_due(&s_tx_group, loop_now_us,
                               P300_TCP_COALESCE_MAX_WAIT_MS)) {
             flush_tx_group();
+        }
+        if (p300_cfg_diagnostic_expired(loop_now_us,
+                eeg_acq_get_config_id()==EEG_ACQ_CONFIG_INTERNAL_TEST,
+                data_connected(), &diagnostic_offline_since)) {
+            s_restore_normal_requested=true;
         }
         if (s_restore_normal_requested) {
             flush_tx_group();
@@ -1580,6 +1711,9 @@ static void stream_task(void *arg)
             building_count = 0;
         }
         const int64_t now_us = esp_timer_get_time();
+        if (building_count == 0U && run_pending_cfg()) {
+            memset(&building,0,sizeof(building)); continue;
+        }
         pending_self_test_t self_test_request = {0};
         if (building_count == 0U && take_self_test_request(&self_test_request)) {
             flush_tx_group();
@@ -1670,6 +1804,7 @@ esp_err_t p300_stream_start(void)
     memset(&s_bias_source, 0, sizeof(s_bias_source));
     memset(&s_tx_control_source, 0, sizeof(s_tx_control_source));
     memset(&s_stats, 0, sizeof(s_stats));
+    memset(&s_cfg_state,0,sizeof(s_cfg_state));
     p300_tx_group_init(&s_tx_group);
     s_batch_head = s_batch_tail = s_batch_count = s_dedup_next = 0;
     s_unix_ready = false;
@@ -1688,7 +1823,9 @@ esp_err_t p300_stream_start(void)
                     NULL, P300_MARKER_TASK_PRIORITY, &s_marker_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(stream_task, "p300_tcp", P300_STREAM_TASK_STACK_SIZE,
+    /* Joint-fit diagnostics need more stack even with an older local config. */
+    const uint32_t stream_stack = P300_STREAM_TASK_STACK_SIZE < 8192U ? 8192U : P300_STREAM_TASK_STACK_SIZE;
+    if (xTaskCreate(stream_task, "p300_tcp", stream_stack,
                     NULL, P300_STREAM_TASK_PRIORITY, &s_stream_task) != pdPASS) {
         s_stop_requested = true;
         return ESP_ERR_NO_MEM;
@@ -1739,7 +1876,7 @@ esp_err_t p300_stream_set_mode(bool wifi)
     if (!s_stream_task) return ESP_ERR_INVALID_STATE;
     if (wifi==s_wifi_mode) return ESP_OK;
     portENTER_CRITICAL(&s_mux);
-    bool busy=s_requested_mode>=0 || s_impedance.active || s_impedance.pending ||
+    bool busy=s_cfg_state.pending || s_cfg_state.active || s_requested_mode>=0 || s_impedance.active || s_impedance.pending ||
         s_self_test.active || s_self_test.pending || s_bias_state.active || s_bias_state.pending || s_gain_state.active || s_gain_state.pending;
     if (!busy) s_requested_mode=wifi?1:0;
     portEXIT_CRITICAL(&s_mux);
@@ -1761,7 +1898,7 @@ esp_err_t p300_stream_restart(void)
 {
     if (!s_stream_task) return ESP_ERR_INVALID_STATE;
     portENTER_CRITICAL(&s_mux);
-    bool busy=s_requested_mode>=0 || s_impedance.active || s_impedance.pending ||
+    bool busy=s_cfg_state.pending || s_cfg_state.active || s_requested_mode>=0 || s_impedance.active || s_impedance.pending ||
         s_self_test.active || s_self_test.pending || s_bias_state.active || s_bias_state.pending || s_gain_state.active || s_gain_state.pending;
     if (!busy) s_requested_mode=s_wifi_mode?1:0;
     portEXIT_CRITICAL(&s_mux);

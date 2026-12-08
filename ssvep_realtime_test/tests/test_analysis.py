@@ -67,6 +67,18 @@ class NumericalTests(unittest.TestCase):
                 self.assertTrue(all(0 <= r <= 1 for r in r["fbcca_rhos"]))
                 np.testing.assert_array_equal(original, data)
 
+    def test_disabled_channels_are_explicitly_excluded_at_every_supported_c5_rate(self):
+        for rate in (250,500,1000):
+            analyzer=Analyzer(Settings())
+            analyzer.active_channel_mask=3
+            data=samples(17,rate,0,rate*6,np.random.default_rng(6))
+            analyzer.feed(data,rate)
+            result=analyzer.result()
+            self.assertTrue(result["valid"])
+            self.assertEqual(result["cca_frequency"],17)
+            self.assertEqual(result["used_channels"],[1,2])
+            for ch in range(3,9):self.assertEqual(result["excluded"][str(ch)],"Monitor已停用")
+
     def test_invalid_window_and_reset(self):
         a = Analyzer(Settings(analysis_profile="focused", harmonics=2))
         self.assertFalse(a.result()["valid"])

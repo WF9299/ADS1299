@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "driver/gpio.h"
 #include "eeg_drdy_health.h"
@@ -77,6 +78,10 @@ static volatile uint8_t s_normal_bias_mask = P300_ADS_CHANNEL_MASK;
 static volatile bool s_normal_bias_verified;
 static volatile uint8_t s_normal_gain = 12U;
 static volatile bool s_gain_verified;
+static volatile uint16_t s_normal_rate = P300_SAMPLE_RATE_HZ;
+static volatile uint16_t s_capture_rate = P300_SAMPLE_RATE_HZ;
+static volatile uint8_t s_normal_channel_mask = P300_ADS_CHANNEL_MASK;
+static uint8_t s_test_frequency = 1, s_test_amplitude = 0;
 #if P300_ADS1299_INTERNAL_TEST
 static ads1299_self_test_t s_self_test;
 #endif
@@ -84,16 +89,28 @@ static ads1299_self_test_t s_self_test;
 static esp_err_t apply_normal_config(uint8_t bias_mask)
 {
     s_gain_verified = false;
-    const esp_err_t err = ads1299_apply_normal_config(bias_mask, s_normal_gain);
+    esp_err_t err = ads1299_set_acquisition_config(s_normal_rate, s_normal_channel_mask);
+    if (err == ESP_OK) err = ads1299_apply_normal_config(bias_mask, s_normal_gain);
+    if (err == ESP_OK) s_capture_rate = s_normal_rate;
     s_gain_verified = err == ESP_OK;
+    return err;
+}
+
+static esp_err_t apply_diagnostic_config(uint8_t config_id)
+{
+    ESP_RETURN_ON_ERROR(ads1299_set_acquisition_config(1000U, P300_ADS_CHANNEL_MASK), TAG, "diagnostic acquisition");
+    const esp_err_t err = config_id == EEG_ACQ_CONFIG_INTERNAL_SHORT
+        ? ads1299_apply_internal_short_config()
+        : ads1299_apply_internal_test_options(s_test_frequency, s_test_amplitude);
+    if (err == ESP_OK) s_capture_rate = 1000U;
     return err;
 }
 
 static esp_err_t apply_ads1299_capture_config(void)
 {
     s_gain_verified = false;
-    const esp_err_t err = s_config_id == EEG_ACQ_CONFIG_INTERNAL_SHORT
-        ? ads1299_apply_internal_short_config() : apply_normal_config(s_normal_bias_mask);
+    const esp_err_t err = s_config_id == EEG_ACQ_CONFIG_NORMAL
+        ? apply_normal_config(s_normal_bias_mask) : apply_diagnostic_config(s_config_id);
     s_gain_verified = err == ESP_OK;
     return err;
 }
@@ -274,6 +291,7 @@ static void reset_drdy_health_window(int64_t now_us)
     s_last_stats_log_us = now_us;
 }
 
+#if P300_LOG_ACQ_STATS
 static void log_drdy_health(int64_t now_us, const eeg_acq_stats_t *stats)
 {
     uint32_t hardware_edges = 0U;
@@ -320,7 +338,7 @@ static void log_drdy_health(int64_t now_us, const eeg_acq_stats_t *stats)
         .low_level_recovery = low_recovery,
         .reinit_count = reinit_count,
         .window_us = window_us,
-        .expected_rate_hz = P300_SAMPLE_RATE_HZ,
+        .expected_rate_hz = eeg_acq_get_sample_rate(),
         .hardware_available = hardware_available,
         .paused = paused,
     };
@@ -349,6 +367,7 @@ static void log_drdy_health(int64_t now_us, const eeg_acq_stats_t *stats)
              detail,
              drdy_level);
 }
+#endif
 
 bool eeg_acq_is_running(void)
 {
@@ -373,8 +392,14 @@ bool eeg_acq_normal_bias_is_verified(void)
 uint8_t eeg_acq_get_normal_gain(void) { return s_normal_gain; }
 uint8_t eeg_acq_get_gain(void)
 {
-    return s_config_id == EEG_ACQ_CONFIG_INTERNAL_SHORT ? 12U : s_normal_gain;
+    return s_config_id != EEG_ACQ_CONFIG_NORMAL ? 12U : s_normal_gain;
 }
+uint16_t eeg_acq_get_sample_rate(void) { return s_capture_rate; }
+uint16_t eeg_acq_get_normal_sample_rate(void) { return s_normal_rate; }
+uint8_t eeg_acq_get_normal_channel_mask(void) { return s_normal_channel_mask; }
+uint8_t eeg_acq_get_active_mask(void) { return s_config_id == EEG_ACQ_CONFIG_NORMAL ? s_normal_channel_mask : 255U; }
+uint8_t eeg_acq_get_test_frequency(void) { return s_test_frequency; }
+uint8_t eeg_acq_get_test_amplitude(void) { return s_test_amplitude; }
 bool eeg_acq_gain_is_verified(void) { return s_gain_verified; }
 
 bool eeg_acq_is_settling(void)
@@ -458,7 +483,8 @@ static esp_err_t resume_after_mode_config(void)
 eeg_acq_mode_switch_status_t eeg_acq_set_config_id(uint8_t target_config_id)
 {
     if (target_config_id != EEG_ACQ_CONFIG_NORMAL &&
-        target_config_id != EEG_ACQ_CONFIG_INTERNAL_SHORT) {
+        target_config_id != EEG_ACQ_CONFIG_INTERNAL_SHORT &&
+        target_config_id != EEG_ACQ_CONFIG_INTERNAL_TEST) {
         return EEG_ACQ_MODE_SWITCH_INVALID_REQUEST;
     }
     if (!s_running || s_board == NULL) {
@@ -477,9 +503,9 @@ eeg_acq_mode_switch_status_t eeg_acq_set_config_id(uint8_t target_config_id)
     eeg_acq_clear_buffer();
 
     s_gain_verified = false;
-    esp_err_t err = target_config_id == EEG_ACQ_CONFIG_INTERNAL_SHORT
-                        ? ads1299_apply_internal_short_config()
-                        : apply_normal_config(s_normal_bias_mask);
+    esp_err_t err = target_config_id == EEG_ACQ_CONFIG_NORMAL
+                        ? apply_normal_config(s_normal_bias_mask)
+                        : apply_diagnostic_config(target_config_id);
     if (err == ESP_OK) {
         err = resume_after_mode_config();
     }
@@ -518,7 +544,7 @@ eeg_acq_mode_switch_status_t eeg_acq_set_config_id(uint8_t target_config_id)
 
 eeg_acq_bias_switch_status_t eeg_acq_set_normal_bias_mask(uint8_t target_mask)
 {
-    if ((target_mask & (uint8_t)~P300_ADS_CHANNEL_MASK) != 0U) {
+    if ((target_mask & (uint8_t)~s_normal_channel_mask) != 0U) {
         return EEG_ACQ_BIAS_SWITCH_INVALID_REQUEST;
     }
     if (!s_running || s_board == NULL || s_config_id != EEG_ACQ_CONFIG_NORMAL) {
@@ -576,6 +602,48 @@ eeg_acq_bias_switch_status_t eeg_acq_set_normal_bias_mask(uint8_t target_mask)
     s_discard_samples = EEG_ACQ_MODE_SETTLE_SAMPLES;
     eeg_acq_clear_buffer();
     return EEG_ACQ_BIAS_SWITCH_APPLY_FAILED;
+}
+
+eeg_acq_mode_switch_status_t eeg_acq_set_internal_test(uint8_t frequency, uint8_t amplitude)
+{
+    if (frequency > 3 || frequency == 2 || amplitude > 1) return EEG_ACQ_MODE_SWITCH_INVALID_REQUEST;
+    if (s_config_id != EEG_ACQ_CONFIG_NORMAL) return EEG_ACQ_MODE_SWITCH_INVALID_REQUEST;
+    s_test_frequency = frequency; s_test_amplitude = amplitude;
+    return eeg_acq_set_config_id(EEG_ACQ_CONFIG_INTERNAL_TEST);
+}
+
+eeg_acq_gain_switch_status_t eeg_acq_set_acquisition(uint16_t rate, uint8_t mask)
+{
+    if (!ads1299_rate_config1(rate) || !mask || (mask & (uint8_t)~P300_ADS_CHANNEL_MASK))
+        return EEG_ACQ_GAIN_SWITCH_INVALID_REQUEST;
+    if (!s_running || !s_board || s_config_id != EEG_ACQ_CONFIG_NORMAL)
+        return EEG_ACQ_GAIN_SWITCH_INTERNAL_ERROR;
+    const uint8_t next_bias = s_normal_bias_mask & mask;
+    if (s_normal_bias_mask && !next_bias) return EEG_ACQ_GAIN_SWITCH_INVALID_REQUEST;
+    const uint16_t old_rate = s_normal_rate;
+    const uint8_t old_mask = s_normal_channel_mask, old_bias = s_normal_bias_mask;
+    esp_err_t err = eeg_acq_pause_ads1299_stream();
+    if (err != ESP_OK && !s_paused) return EEG_ACQ_GAIN_SWITCH_APPLY_FAILED;
+    eeg_acq_clear_buffer(); s_gain_verified = s_normal_bias_verified = false;
+    if (err == ESP_OK) {
+        s_normal_rate = rate; s_normal_channel_mask = mask; s_normal_bias_mask = next_bias;
+        err = apply_normal_config(next_bias);
+    }
+    s_discard_samples = EEG_ACQ_MODE_SETTLE_SAMPLES;
+    if (err == ESP_OK) err = resume_after_mode_config();
+    if (err == ESP_OK) {
+        s_gain_verified = s_normal_bias_verified = true;
+        eeg_acq_clear_buffer(); return EEG_ACQ_GAIN_SWITCH_OK;
+    }
+    s_normal_rate = old_rate; s_normal_channel_mask = old_mask; s_normal_bias_mask = old_bias;
+    ads1299_stop_continuous();
+    if (apply_normal_config(old_bias) != ESP_OK || resume_after_mode_config() != ESP_OK) {
+        s_gain_verified = s_normal_bias_verified = false;
+        s_pause_requested = s_paused = true;
+        eeg_acq_clear_buffer(); return EEG_ACQ_GAIN_SWITCH_RESTORE_FAILED;
+    }
+    s_gain_verified = s_normal_bias_verified = true;
+    eeg_acq_clear_buffer(); return EEG_ACQ_GAIN_SWITCH_APPLY_FAILED;
 }
 
 eeg_acq_gain_switch_status_t eeg_acq_set_normal_gain(uint8_t target_gain)
@@ -658,7 +726,7 @@ static esp_err_t end_measurement_capture(void)
 }
 
 static esp_err_t capture_measurement_frames(uint16_t frame_count,
-                                            eeg_impedance_accumulator_t *accumulator)
+                                            eeg_impedance_frame_t *frames)
 {
     for (uint16_t index = 0; index < frame_count; ++index) {
         uint32_t notifications = ulTaskNotifyTake(
@@ -683,10 +751,9 @@ static esp_err_t capture_measurement_frames(uint16_t frame_count,
                      frame.status[0], frame.status[1], frame.status[2]);
             return ESP_ERR_INVALID_RESPONSE;
         }
-        if (accumulator != NULL) {
-            eeg_impedance_accumulator_add(accumulator,
-                                          (uint64_t)esp_timer_get_time(),
-                                          frame.channel);
+        if (frames != NULL) {
+            frames[index].timestamp_us = (uint64_t)esp_timer_get_time();
+            memcpy(frames[index].channel, frame.channel, sizeof(frame.channel));
         }
     }
     return ESP_OK;
@@ -709,33 +776,134 @@ static uint32_t impedance_u32(double value, bool *clipped)
     return (uint32_t)(value + 0.5);
 }
 
-esp_err_t eeg_acq_measure_impedance(uint8_t channel_mask,
-                                    eeg_acq_impedance_result_t *result)
-{
-    if (result == NULL || channel_mask == 0U) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!s_running || s_board == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (s_config_id != EEG_ACQ_CONFIG_NORMAL) {
-        return ESP_ERR_INVALID_STATE;
-    }
 
+static uint16_t impedance_permille(double value)
+{
+    if (!isfinite(value) || value < 0) return UINT16_MAX;
+    return value >= 65.534 ? UINT16_MAX-1U : (uint16_t)(value*1000.0+.5);
+}
+
+static esp_err_t capture_excitation(uint8_t mask, uint8_t current_na,
+                                    eeg_impedance_frame_t *frames)
+{
+    esp_err_t err = ads1299_configure_leadoff_ac_current(mask, current_na);
+    if (err != ESP_OK) return err;
+    err = begin_measurement_capture();
+    if (err != ESP_OK) return err;
+    err = capture_measurement_frames(320U, NULL);
+    if (err == ESP_OK) err = capture_measurement_frames(1280U, frames);
+    const esp_err_t stop_err = end_measurement_capture();
+    return err == ESP_OK ? stop_err : err;
+}
+
+static esp_err_t apply_impedance_capture_config(uint8_t bias_mask)
+{
+    ESP_RETURN_ON_ERROR(ads1299_set_acquisition_config(1000U, s_normal_channel_mask), TAG, "impedance acquisition");
+    const esp_err_t err = ads1299_apply_normal_config(bias_mask, 12U);
+    if (err == ESP_OK) s_capture_rate = 1000U;
+    return err;
+}
+
+/* A paired background is taken again before each single-electrode excitation. */
+static esp_err_t capture_impedance_background(eeg_impedance_frame_t *frames)
+{
+    esp_err_t err=apply_impedance_capture_config(s_normal_bias_mask);
+    if (err != ESP_OK) return err;
+    err=begin_measurement_capture();
+    if (err != ESP_OK) return err;
+    err=capture_measurement_frames(64U,NULL);
+    if (err==ESP_OK) err=capture_measurement_frames(640U,frames);
+    const esp_err_t stopped=end_measurement_capture();
+    return err==ESP_OK ? stopped : err;
+}
+
+static void store_impedance_channel(eeg_acq_impedance_result_t *result, unsigned ch,
+                                    const eeg_impedance_result_t *quality,
+                                    const eeg_impedance_result_t *low_quality,
+                                    uint8_t dc_unstable, bool *clipped)
+{
+    const uint8_t bit=(uint8_t)(1U<<ch);
+    result->nominal_ohm[ch]=UINT32_MAX;
+    result->valid_mask=(result->valid_mask & ~bit) | (quality->valid_mask & bit);
+    result->clipped_mask=(result->clipped_mask & ~bit) | (quality->clipped_mask & bit);
+    result->reasons[ch]=quality->reasons[ch];
+    if (result->open_mask&bit) result->reasons[ch]|=EEG_IMPEDANCE_OPEN;
+    if (dc_unstable&bit) result->reasons[ch]|=EEG_IMPEDANCE_DC_UNSTABLE;
+    result->excitation_nv_peak[ch]=impedance_u32(quality->voltage_peak_v[ch]*1e9,clipped);
+    result->noise_nv[ch]=impedance_u32(quality->noise_v[ch]*1e9,clipped);
+    result->stability_permille[ch]=impedance_permille(quality->stability[ch]);
+    result->uncertainty_permille[ch]=impedance_permille(quality->uncertainty[ch]);
+    if (result->profile) {
+        result->enhanced[ch]=2; /* Unavailable; never silently call it passed. */
+        result->low_excitation_nv[ch]=impedance_u32(low_quality->voltage_peak_v[ch]*1e9,clipped);
+        if ((result->valid_mask&bit) && (low_quality->valid_mask&bit)) {
+            const double h=quality->voltage_peak_v[ch], l=low_quality->voltage_peak_v[ch];
+            const double he=2*h*quality->uncertainty[ch], le=2*l*low_quality->uncertainty[ch];
+            const double min_ratio=fmax(0,h-he)/fmax(l+le,1e-15);
+            const double max_ratio=(h+he)/fmax(l-le,1e-15);
+            if (max_ratio>=8.0/3.0-1e-6 && min_ratio<=6.0+1e-6) result->enhanced[ch]=1;
+            else {
+                result->enhanced[ch]=3;
+                result->reasons[ch]|=EEG_IMPEDANCE_ENHANCED;
+                result->valid_mask&=(uint8_t)~bit;
+            }
+        }
+    }
+    if (result->valid_mask&bit) result->nominal_ohm[ch]=impedance_u32(quality->nominal_ohm[ch],clipped);
+}
+
+/* Non-driven channels are witnesses, never electrodes with a measured impedance.
+ * Report measurable responses. Flag ambiguous localization if a witness could
+ * match/exceed the driven amplitude within the existing fit error bounds. */
+static void store_impedance_witnesses(eeg_acq_impedance_result_t *result, unsigned ch,
+                                      const eeg_impedance_result_t *q, bool *clipped)
+{
+    const uint8_t target=(uint8_t)(1U<<ch);
+    const uint8_t witnesses=q->valid_mask & result->observed_mask & ~target;
+    result->witness_mask[ch]=witnesses;
+    double largest=0;
+    for (unsigned other=0;other<8;++other) if (witnesses & (1U<<other)) {
+        const double peak=q->voltage_peak_v[other];
+        largest=fmax(largest,peak);
+        if (peak*(1+2*q->uncertainty[other]) >= q->voltage_peak_v[ch]*(1-2*q->uncertainty[ch]))
+            result->common_mask|=target;
+    }
+    if (witnesses) result->witness_peak_nv[ch]=impedance_u32(largest*1e9,clipped);
+}
+
+esp_err_t eeg_acq_measure_impedance_version(uint8_t channel_mask, uint8_t profile, uint8_t version,
+                                            eeg_acq_impedance_result_t *result)
+{
+    if (result == NULL || channel_mask == 0U || profile > 1U || version < 1 || version > 3) return ESP_ERR_INVALID_ARG;
+    if (!s_running || s_board == NULL || s_config_id != EEG_ACQ_CONFIG_NORMAL) return ESP_ERR_INVALID_STATE;
     memset(result, 0, sizeof(*result));
-    for (uint8_t channel = 0; channel < EEG_ACQ_CHANNEL_COUNT; ++channel) {
-        result->nominal_ohm[channel] = UINT32_MAX;
-        result->excitation_nv_peak[channel] = UINT32_MAX;
+    const bool evidence=version==3;
+    result->profile = profile;
+    result->frequency_millihz = 31250;
+    result->mains_millihz = 50000;
+    for (unsigned ch=0; ch<8; ++ch) {
+        result->witness_peak_nv[ch] = UINT32_MAX;
+        result->nominal_ohm[ch] = UINT32_MAX;
+        result->excitation_nv_peak[ch] = UINT32_MAX;
+        result->low_excitation_nv[ch] = UINT32_MAX;
+        result->noise_nv[ch] = UINT32_MAX;
+        result->stability_permille[ch] = UINT16_MAX;
+        result->uncertainty_permille[ch] = UINT16_MAX;
     }
     result->status = EEG_ACQ_IMPEDANCE_STATUS_INTERNAL_ERROR;
     const int64_t started_us = esp_timer_get_time();
-    const uint8_t tested_mask = (uint8_t)(channel_mask & P300_ADS_CHANNEL_MASK);
+    const uint8_t tested = channel_mask & s_normal_channel_mask;
+    if (!tested) {
+        result->status = EEG_ACQ_IMPEDANCE_STATUS_INVALID_REQUEST;
+        return ESP_OK;
+    }
+    const size_t bytes = sizeof(eeg_impedance_frame_t) * (640U + 1280U + (profile ? 1280U : 0U));
+    eeg_impedance_frame_t *buffer = heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buffer) buffer = heap_caps_calloc(1, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!buffer) return ESP_ERR_NO_MEM;
+    eeg_impedance_frame_t *background = buffer, *high = buffer+640, *low = buffer+1920;
     bool paused = false;
-    bool measurement_capture_started = false;
-    eeg_impedance_accumulator_t background = {0};
-    eeg_impedance_accumulator_t excited = {0};
-    eeg_impedance_result_t calculated = {0};
-
+    eeg_impedance_result_t quality = {0}, low_quality = {0};
     esp_err_t err = eeg_acq_pause_ads1299_stream();
     paused = s_paused;
     if (err != ESP_OK) {
@@ -743,130 +911,119 @@ esp_err_t eeg_acq_measure_impedance(uint8_t channel_mask,
                                                 : EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED;
         goto cleanup;
     }
-    result->tested_mask = tested_mask;
+    result->tested_mask = tested;
+    result->observed_mask = s_normal_channel_mask;
+    result->diagnostic_bias_mask = s_normal_bias_mask;
     eeg_acq_clear_buffer();
-
-    s_gain_verified = false;  /* Diagnostic samples use their own fixed scale. */
-    err = ads1299_apply_normal_config(s_normal_bias_mask, 12U);
-    if (err != ESP_OK) {
-        result->status = EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED;
-        goto cleanup;
-    }
-    err = ads1299_configure_leadoff_dc(tested_mask);
-    if (err != ESP_OK || ads1299_start_continuous() != ESP_OK) {
-        result->status = EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED;
-        goto cleanup;
-    }
+    s_gain_verified = false;
+    err = apply_impedance_capture_config(s_normal_bias_mask);
+    if (err == ESP_OK) err = ads1299_configure_leadoff_dc(tested);
+    if (err == ESP_OK) err = ads1299_start_continuous();
+    if (err != ESP_OK) { result->status=EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED; goto cleanup; }
     vTaskDelay(pdMS_TO_TICKS(P300_IMPEDANCE_DC_SETTLE_MS));
-    ads1299_leadoff_result_t dc_result = {0};
-    err = ads1299_read_leadoff_status(tested_mask, &dc_result);
-    if (err != ESP_OK) {
-        result->status = EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED;
-        goto cleanup;
+    uint8_t dc_votes[8]={0}, dc_unstable=0;
+    for (unsigned vote=0; vote<5; ++vote) {
+        if (vote) vTaskDelay(pdMS_TO_TICKS(20));
+        ads1299_leadoff_result_t dc={0};
+        err=ads1299_read_leadoff_status(tested,&dc);
+        if (err!=ESP_OK) { result->status=EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED; goto cleanup; }
+        result->dc_samples[vote]=dc.loff_statp;
+        for (unsigned ch=0;ch<8;++ch) if (dc.loff_statp & (1U<<ch)) ++dc_votes[ch];
     }
-    result->tested_mask = dc_result.tested_channel_mask;
-    result->open_mask = dc_result.loff_statp;
+    for (unsigned ch=0;ch<8;++ch) {
+        if (dc_votes[ch]>=4) result->open_mask |= (uint8_t)(1U<<ch);
+        else if (dc_votes[ch]>1) dc_unstable |= (uint8_t)(1U<<ch);
+    }
     result->flags |= EEG_ACQ_IMPEDANCE_FLAG_DC_VALID;
-
-    err = ads1299_apply_normal_config(s_normal_bias_mask, 12U);
-    if (err != ESP_OK) {
-        result->status = EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED;
-        goto cleanup;
-    }
-    eeg_impedance_accumulator_reset(&background);
-    err = begin_measurement_capture();
-    measurement_capture_started = err == ESP_OK;
-    if (err == ESP_OK) {
-        err = capture_measurement_frames(P300_IMPEDANCE_BACKGROUND_SAMPLES, &background);
-    }
-    if (measurement_capture_started) {
-        const esp_err_t stop_err = end_measurement_capture();
-        measurement_capture_started = false;
-        if (err == ESP_OK) {
-            err = stop_err;
+    const uint8_t dc_alert=result->open_mask | dc_unstable;
+    const uint8_t quick_mask=tested & ~dc_alert;
+    bool clipped=false;
+    /* Legacy clients still receive the original simultaneously driven acquisition.
+     * For v3 do not drive suspect channels while estimating the healthy group. */
+    if (!evidence || quick_mask) {
+        const uint8_t drive=evidence ? quick_mask : tested;
+        err=capture_impedance_background(background);
+        if (err==ESP_OK) err=capture_excitation(drive,24U,high);
+        if (err==ESP_OK && profile) err=capture_excitation(drive,6U,low);
+        if (err!=ESP_OK) { result->status=EEG_ACQ_IMPEDANCE_STATUS_SAMPLE_TIMEOUT; goto cleanup; }
+        result->sample_count=1280U;
+        if (quick_mask) {
+            if (!eeg_impedance_analyze(background,640,high,1280,quick_mask,24,&quality) ||
+                (profile && !eeg_impedance_analyze(background,640,low,1280,quick_mask,6,&low_quality))) goto cleanup;
+            result->fitted_mask=quick_mask;
+            result->frequency_millihz=(uint32_t)(quality.frequency_hz*1000+.5);
+            result->mains_millihz=(uint32_t)(quality.mains_hz*1000+.5);
+        }
+        for (unsigned ch=0;ch<8;++ch) if (tested & (1U<<ch)) {
+            if (quick_mask & (1U<<ch)) store_impedance_channel(result,ch,&quality,&low_quality,dc_unstable,&clipped);
+            else result->reasons[ch]=(result->open_mask & (1U<<ch)) ? EEG_IMPEDANCE_OPEN : EEG_IMPEDANCE_DC_UNSTABLE;
         }
     }
-    if (err != ESP_OK) {
-        result->status = EEG_ACQ_IMPEDANCE_STATUS_SAMPLE_TIMEOUT;
-        goto cleanup;
-    }
-
-    err = ads1299_configure_leadoff_ac(tested_mask);
-    if (err != ESP_OK) {
-        result->status = EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED;
-        goto cleanup;
-    }
-    eeg_impedance_accumulator_reset(&excited);
-    err = begin_measurement_capture();
-    measurement_capture_started = err == ESP_OK;
-    if (err == ESP_OK) {
-        err = capture_measurement_frames(P300_IMPEDANCE_SETTLE_SAMPLES, NULL);
-    }
-    if (err == ESP_OK) {
-        err = capture_measurement_frames(P300_IMPEDANCE_MEASURE_SAMPLES, &excited);
-    }
-    if (measurement_capture_started) {
-        const esp_err_t stop_err = end_measurement_capture();
-        measurement_capture_started = false;
-        if (err == ESP_OK) {
-            err = stop_err;
+    result->quick_valid_mask=result->valid_mask;
+    uint8_t recheck=evidence ? tested & ~result->quick_valid_mask : 0;
+    for (unsigned ch=0;ch<8;++ch) {
+        const uint8_t bit=(uint8_t)(1U<<ch);
+        if (!(recheck & bit)) continue;
+        /* Do not start further excitations after the diagnostic time budget. */
+        if (esp_timer_get_time()-started_us > (profile ? 75000000LL : 50000000LL)) {
+            result->status=EEG_ACQ_IMPEDANCE_STATUS_SAMPLE_TIMEOUT; goto cleanup;
         }
-    }
-    result->sample_count = excited.sample_count > UINT16_MAX ? UINT16_MAX
-                                                              : (uint16_t)excited.sample_count;
-    if (err != ESP_OK) {
-        result->status = EEG_ACQ_IMPEDANCE_STATUS_SAMPLE_TIMEOUT;
-        goto cleanup;
-    }
-    if (!eeg_impedance_calculate(&background, &excited, tested_mask, &calculated)) {
-        result->status = EEG_ACQ_IMPEDANCE_STATUS_INTERNAL_ERROR;
-        goto cleanup;
-    }
-
-    bool value_clipped = calculated.clipped_mask != 0U;
-    for (uint8_t channel = 0; channel < EEG_ACQ_CHANNEL_COUNT; ++channel) {
-        const uint8_t bit = (uint8_t)(1U << channel);
-        if ((calculated.valid_mask & bit) == 0U) {
-            continue;
+        err=capture_impedance_background(background);
+        if (err==ESP_OK) err=capture_excitation(bit,24,high);
+        if (err==ESP_OK && profile) err=capture_excitation(bit,6,low);
+        if (err!=ESP_OK) { result->status=EEG_ACQ_IMPEDANCE_STATUS_SAMPLE_TIMEOUT; goto cleanup; }
+        /* Only stable control channels (or the target itself) choose the mains model. */
+        if (!eeg_impedance_analyze_observed(background,640,high,1280,result->observed_mask,
+                result->quick_valid_mask ? result->quick_valid_mask : bit,24,&quality) ||
+            (profile && !eeg_impedance_analyze(background,640,low,1280,bit,6,&low_quality))) goto cleanup;
+        result->recheck_mask |= bit;
+        result->fitted_mask |= bit;
+        result->sample_count=1280;
+        if (!result->quick_valid_mask && result->recheck_mask==bit) {
+            result->frequency_millihz=(uint32_t)(quality.frequency_hz*1000+.5);
+            result->mains_millihz=(uint32_t)(quality.mains_hz*1000+.5);
         }
-        result->excitation_nv_peak[channel] =
-            impedance_u32(calculated.voltage_peak_v[channel] * 1.0e9, &value_clipped);
-        if ((result->open_mask & bit) == 0U) {
-            result->nominal_ohm[channel] =
-                impedance_u32(calculated.nominal_ohm[channel], &value_clipped);
-        }
+        store_impedance_channel(result,ch,&quality,&low_quality,dc_unstable,&clipped);
+        store_impedance_witnesses(result,ch,&quality,&clipped);
     }
-    result->flags |= EEG_ACQ_IMPEDANCE_FLAG_AC_VALID |
-                     EEG_ACQ_IMPEDANCE_FLAG_BACKGROUND_SUBTRACTED;
-    if (value_clipped) {
-        result->flags |= EEG_ACQ_IMPEDANCE_FLAG_CLIPPED;
-    }
-    result->status = EEG_ACQ_IMPEDANCE_STATUS_OK;
-
+    /* A common problem is not eight independently confirmed open electrodes. */
+    if (evidence && (!result->diagnostic_bias_mask ||
+        ((tested & (tested-1)) && !(result->valid_mask & ~dc_alert & ~result->common_mask))))
+        result->group_uncertain=1;
+    if (!evidence || result->fitted_mask) result->flags |= EEG_ACQ_IMPEDANCE_FLAG_BACKGROUND_SUBTRACTED;
+    if (!evidence || result->valid_mask) result->flags |= EEG_ACQ_IMPEDANCE_FLAG_AC_VALID;
+    if (clipped || result->clipped_mask) result->flags |= EEG_ACQ_IMPEDANCE_FLAG_CLIPPED;
+    result->status=EEG_ACQ_IMPEDANCE_STATUS_OK;
 cleanup:
-    if (measurement_capture_started) {
-        end_measurement_capture();
-    }
+    if (result->status!=EEG_ACQ_IMPEDANCE_STATUS_OK) result->valid_mask=0;
     if (paused) {
-        if (eeg_acq_resume_ads1299_stream() != ESP_OK) {
-            result->status = EEG_ACQ_IMPEDANCE_STATUS_RESTORE_FAILED;
-        } else {
-            eeg_acq_clear_buffer();
-        }
+        if (eeg_acq_resume_ads1299_stream()!=ESP_OK) {
+            result->status=EEG_ACQ_IMPEDANCE_STATUS_RESTORE_FAILED;
+            result->valid_mask=0;
+            for(unsigned ch=0;ch<8;++ch) result->nominal_ohm[ch]=UINT32_MAX;
+        } else eeg_acq_clear_buffer();
     }
-    const int64_t duration_us = esp_timer_get_time() - started_us;
-    const uint64_t duration_ms = duration_us <= 0 ? 0U : (uint64_t)duration_us / 1000U;
-    result->duration_ms = duration_ms > UINT16_MAX ? UINT16_MAX : (uint16_t)duration_ms;
-    ESP_LOGI(TAG,
-             "impedance complete: status=%u tested=0x%02x open=0x%02x flags=0x%02x "
-             "samples=%u duration_ms=%u",
-             (unsigned)result->status,
-             result->tested_mask,
-             result->open_mask,
-             result->flags,
-             (unsigned)result->sample_count,
-             (unsigned)result->duration_ms);
+    if (result->status!=EEG_ACQ_IMPEDANCE_STATUS_OK) {
+        result->flags &= (uint8_t)~EEG_ACQ_IMPEDANCE_FLAG_AC_VALID;
+        for (unsigned ch=0;ch<8;++ch) result->nominal_ohm[ch]=UINT32_MAX;
+    }
+    free(buffer);
+    const int64_t elapsed=esp_timer_get_time()-started_us;
+    result->duration_ms=elapsed>65535000 ? UINT16_MAX : (uint16_t)(elapsed>0 ? elapsed/1000 : 0);
+    ESP_LOGI(TAG,"impedance quality: status=%u profile=%u tested=0x%02x valid=0x%02x duration=%u ms",
+             (unsigned)result->status,profile,tested,result->valid_mask,result->duration_ms);
     return ESP_OK;
+}
+
+esp_err_t eeg_acq_measure_impedance_profile(uint8_t channel_mask, uint8_t profile,
+                                            eeg_acq_impedance_result_t *result)
+{
+    return eeg_acq_measure_impedance_version(channel_mask,profile,2,result);
+}
+
+esp_err_t eeg_acq_measure_impedance(uint8_t channel_mask, eeg_acq_impedance_result_t *result)
+{
+    return eeg_acq_measure_impedance_profile(channel_mask,0U,result);
 }
 
 static esp_err_t allocate_ring_buffer(void)
@@ -983,6 +1140,8 @@ static void capture_sample(void)
         return;
     }
 
+#if P300_LOG_ACQ_STATS
+    /* A raw-frame dump can also block the first few conversion reads. */
     if (!s_first_frame_logged) {
         s_first_frame_logged = true;
         ESP_LOGI(TAG,
@@ -1000,6 +1159,7 @@ static void capture_sample(void)
                  frame.channel[6],
                  frame.channel[7]);
     }
+#endif
 
     if (s_discard_samples > 0U) {
         s_discard_samples--;
@@ -1019,6 +1179,10 @@ static void capture_sample(void)
         .timestamp_us = (uint64_t)esp_timer_get_time(),
     };
     memcpy(sample.channel, frame.channel, sizeof(sample.channel));
+    if (s_config_id == EEG_ACQ_CONFIG_NORMAL) {
+        for (unsigned ch=0; ch<8; ++ch)
+            if (!(s_normal_channel_mask & (1U<<ch))) sample.channel[ch] = 0;
+    }
     ring_push(&sample);
 
     portENTER_CRITICAL(&s_mux);
@@ -1091,9 +1255,11 @@ static void acq_task(void *arg)
             capture_sample();
         }
 
+        /* Never format/print periodic diagnostics in a production sample loop.
+         * In Wi-Fi-only mode the log hook falls back to blocking UART output. */
+#if P300_LOG_ACQ_STATS
         const int64_t now_us = esp_timer_get_time();
-        if (P300_LOG_ACQ_STATS &&
-            (now_us - s_last_stats_log_us) >= EEG_ACQ_STATS_INTERVAL_US) {
+        if ((now_us - s_last_stats_log_us) >= EEG_ACQ_STATS_INTERVAL_US) {
             s_last_stats_log_us = now_us;
             eeg_acq_stats_t stats = {0};
             eeg_acq_get_stats(&stats);
@@ -1112,7 +1278,37 @@ static void acq_task(void *arg)
                      (s_board != NULL && s_board->ads_drdy >= 0) ? gpio_get_level(s_board->ads_drdy) : -1);
             log_drdy_health(now_us, &stats);
         }
+#endif
     }
+}
+
+/* Boot-only probe, before the ISR/task owns SPI. Discard all probe frames.
+ * A stuck-low DRDY must not pass just because MISO resembles a legal header. */
+static esp_err_t verify_startup_data(const board_config_t *board)
+{
+    const int64_t deadline = esp_timer_get_time() + 1000000LL;
+    unsigned valid_frames = 0;
+    bool saw_high = gpio_get_level(board->ads_drdy) != 0;
+    while (esp_timer_get_time() < deadline) {
+        if (gpio_get_level(board->ads_drdy) != 0) {
+            saw_high = true;
+        } else {
+            ads1299_frame_t frame = {0};
+            ESP_RETURN_ON_ERROR(ads1299_read_frame(&frame), TAG, "startup frame read");
+            ESP_RETURN_ON_FALSE((frame.status[0] & 0xF0U) == 0xC0U,
+                                ESP_ERR_INVALID_RESPONSE, TAG, "startup frame status invalid");
+            if (saw_high) ++valid_frames;
+            /* SCLK raises DRDY; require a new high-to-low transition. */
+            saw_high = gpio_get_level(board->ads_drdy) != 0;
+            if (valid_frames >= 2U) {
+                ESP_LOGI(TAG, "ADS1299 startup DRDY/data probe passed (frames discarded)");
+                return ESP_OK;
+            }
+        }
+        vTaskDelay(1U);
+    }
+    ESP_LOGE(TAG, "ADS1299 startup DRDY/data probe timed out");
+    return ESP_ERR_TIMEOUT;
 }
 
 esp_err_t eeg_acq_start(const board_config_t *board)
@@ -1124,6 +1320,10 @@ esp_err_t eeg_acq_start(const board_config_t *board)
         return ESP_ERR_INVALID_ARG;
     }
 
+    esp_err_t err = ESP_OK;
+    bool monitor_owned = false;
+    bool isr_added = false;
+    s_task = NULL;
     s_board_storage = *board;
     s_board = &s_board_storage;
     s_write_index = 0;
@@ -1142,21 +1342,33 @@ esp_err_t eeg_acq_start(const board_config_t *board)
     s_discard_samples = 0U;
     s_normal_bias_mask = P300_ADS_CHANNEL_MASK;
     s_normal_gain = 12U;
+    s_normal_rate = s_capture_rate = P300_SAMPLE_RATE_HZ;
+    s_normal_channel_mask = P300_ADS_CHANNEL_MASK;
     s_gain_verified = false;
     s_normal_bias_verified = false;
 #if P300_ADS1299_INTERNAL_TEST
     reset_ads1299_self_test();
 #endif
-    ESP_RETURN_ON_ERROR(allocate_ring_buffer(), TAG, "allocate ADS1299 ring");
+    err = allocate_ring_buffer();
+    if (err != ESP_OK) goto fail;
 
     ESP_LOGI(TAG,
              "ADS1299 acquisition bring-up: DRDY gpio=%d current_level=%d sample_rate=%dHz",
              board->ads_drdy,
              gpio_get_level(board->ads_drdy),
              P300_SAMPLE_RATE_HZ);
-    ESP_RETURN_ON_ERROR(apply_ads1299_capture_config(), TAG, "ADS1299 capture config");
-    s_normal_bias_verified = true;
-    ESP_RETURN_ON_ERROR(ads1299_start_continuous(), TAG, "ADS1299 start continuous");
+    err = apply_ads1299_capture_config();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ADS1299 startup capture configuration failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+    /* Normal CONFIG3 enables the reference buffer. Unlike the diagnostic
+     * helpers, normal register configuration has no reference startup delay. */
+    vTaskDelay(pdMS_TO_TICKS(160U) + 1U);
+    err = ads1299_start_continuous();
+    if (err != ESP_OK) goto fail;
+    err = verify_startup_data(board);
+    if (err != ESP_OK) goto fail;
 
     const esp_err_t monitor_err = eeg_drdy_monitor_init(board->ads_drdy);
     if (monitor_err != ESP_OK) {
@@ -1165,30 +1377,27 @@ esp_err_t eeg_acq_start(const board_config_t *board)
                  board->ads_drdy,
                  esp_err_to_name(monitor_err));
     } else {
+        monitor_owned = true;
         ESP_LOGI(TAG, "DRDY PCNT diagnostics enabled on gpio=%d", board->ads_drdy);
     }
 
-    gpio_set_intr_type(board->ads_drdy, GPIO_INTR_NEGEDGE);
-    esp_err_t err = gpio_install_isr_service(0);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        eeg_drdy_monitor_deinit();
-        ESP_RETURN_ON_ERROR(err, TAG, "install GPIO ISR service");
-    }
+    err = gpio_set_intr_type(board->ads_drdy, GPIO_INTR_NEGEDGE);
+    if (err != ESP_OK) goto fail;
+    err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) goto fail;
     err = gpio_isr_handler_add(board->ads_drdy, drdy_isr, NULL);
-    if (err != ESP_OK) {
-        eeg_drdy_monitor_deinit();
-        ESP_RETURN_ON_ERROR(err, TAG, "add DRDY ISR");
-    }
+    if (err != ESP_OK) goto fail;
+    isr_added = true;
 
     /* The C5 has one core: process each DRDY before lower-priority TCP/UDP work. */
     BaseType_t ok = xTaskCreate(acq_task, "eeg_acq", 4096, NULL,
                                 P300_EEG_ACQ_TASK_PRIORITY, &s_task);
     if (ok != pdPASS) {
-        gpio_isr_handler_remove(board->ads_drdy);
-        eeg_drdy_monitor_deinit();
-        return ESP_ERR_NO_MEM;
+        err = ESP_ERR_NO_MEM;
+        goto fail;
     }
 
+    s_normal_bias_verified = true;
     s_running = true;
     ESP_LOGI(TAG, "ADS1299 acquisition started: drdy_gpio=%d expected_sample_rate=%dHz ring=%d mem=%s",
              board->ads_drdy,
@@ -1197,4 +1406,16 @@ esp_err_t eeg_acq_start(const board_config_t *board)
              s_ring_mem_name);
     ESP_LOGI(TAG, "ADS1299 waiting for DRDY falling edges; if drdy stays constant, check CLK/START/PWDN/RESET");
     return ESP_OK;
+
+fail:
+    gpio_intr_disable(board->ads_drdy);
+    if (isr_added) gpio_isr_handler_remove(board->ads_drdy);
+    if (monitor_owned) eeg_drdy_monitor_deinit();
+    ads1299_stop_continuous();
+    s_task = NULL;
+    s_running = false;
+    s_gain_verified = false;
+    s_normal_bias_verified = false;
+    ESP_LOGE(TAG, "ADS1299 acquisition startup failed; resources released: %s", esp_err_to_name(err));
+    return err;
 }

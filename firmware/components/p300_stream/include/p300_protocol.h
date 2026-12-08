@@ -21,6 +21,8 @@ extern "C" {
 #define P300_MARKER_ACK_BYTES 20U
 #define P300_IMPEDANCE_REQUEST_BYTES 16U
 #define P300_IMPEDANCE_RESULT_BYTES 84U
+#define P300_IMPEDANCE_QUALITY_RESULT_BYTES 216U
+#define P300_IMPEDANCE_EVIDENCE_RESULT_BYTES 268U
 #define P300_SELF_TEST_REQUEST_BYTES 16U
 #define P300_SELF_TEST_RESULT_BYTES 20U
 #define P300_BIAS_CONTROL_REQUEST_BYTES 16U
@@ -164,6 +166,8 @@ enum {
 typedef struct {
     uint32_t request_id;
     uint8_t channel_mask;
+    uint8_t version;
+    uint8_t profile;
 } p300_impedance_request_t;
 
 typedef struct {
@@ -176,6 +180,23 @@ typedef struct {
     uint16_t sample_count;
     uint32_t nominal_ohm[P300_EEG_CHANNELS];
     uint32_t excitation_nv_peak[P300_EEG_CHANNELS];
+    uint8_t version;
+    uint8_t profile;
+    uint8_t valid_mask;
+    uint8_t clipped_mask;
+    uint32_t frequency_millihz;
+    uint32_t mains_millihz;
+    uint16_t reasons[8];
+    uint16_t stability_permille[8];
+    uint16_t uncertainty_permille[8];
+    uint32_t noise_nv[8];
+    uint32_t low_excitation_nv[8];
+    uint8_t enhanced[8];
+    /* v3 evidence: fitted != trustworthy, and a DC alarm need not invalidate the AC fit. */
+    uint8_t dc_samples[5], fitted_mask, recheck_mask, diagnostic_bias_mask;
+    uint8_t group_uncertain, common_mask, quick_valid_mask, observed_mask;
+    uint8_t witness_mask[8];
+    uint32_t witness_peak_nv[8];
 } p300_impedance_result_t;
 
 typedef struct {

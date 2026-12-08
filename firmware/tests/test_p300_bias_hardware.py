@@ -11,7 +11,7 @@ import unittest
 
 
 def function_body(source, name):
-    match = re.search(r'^(?:static )?(?:esp_err_t|eeg_acq_bias_switch_status_t|eeg_acq_gain_switch_status_t|eeg_acq_mode_switch_status_t)\s+'
+    match = re.search(r'^(?:static )?(?:uint8_t|uint16_t|void|esp_err_t|eeg_acq_bias_switch_status_t|eeg_acq_gain_switch_status_t|eeg_acq_mode_switch_status_t)\s+'
                       + re.escape(name) + r'\([^;]+?\)\s*\{', source, re.M)
     if match is None:
         raise AssertionError('Missing production function '+name)
@@ -32,7 +32,7 @@ class BiasHardwareTests(unittest.TestCase):
         acquire = (root/'components/eeg_acq/eeg_acq.c').read_text()
         fixture = root/'tests/fixtures'
         code = (fixture/'bias_hardware_prefix.h').read_text()
-        for name in ('ads1299_gain_bits', 'ads1299_apply_verified_reference_config_impl',
+        for name in ('ads1299_rate_config1', 'ads1299_set_acquisition_config', 'ads1299_gain_bits', 'ads1299_apply_verified_reference_config_impl',
                      'ads1299_apply_verified_reference_config_with_bias',
                      'ads1299_apply_normal_config',
                      'ads1299_set_bias_sensp_verified'):
@@ -45,7 +45,7 @@ class BiasHardwareTests(unittest.TestCase):
             source.write_text(code)
             binary=Path(folder)/'bias.exe'
             subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                '-Wno-unused-function', '-I'+str(root/'components/ads1299/include'),
+                '-Wno-unused-function', '-Wno-unused-variable', '-I'+str(root/'components/ads1299/include'),
                 str(source), '-o', str(binary)], check=True, capture_output=True)
             result=subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout+result.stderr)

@@ -6,7 +6,7 @@ import re
 import threading
 from PyQt5 import QtCore, QtWidgets
 from tools.p300_serial import SerialSession, serial_ports
-from tools.p300_discovery import new_pairing
+from tools.p300_discovery import new_pairing, valid_pairing
 from tools.p300_windows_network import (
     ProtectedSettings, current_personal_wifi, hotspot_credentials, hotspot_status,
     network_interfaces, open_hotspot_settings, set_hotspot_enabled,
@@ -21,14 +21,28 @@ class ConnectionPanel(QtWidgets.QWidget):
         self.busy = False
         self.closed = False
         self.store = ProtectedSettings()
+        self.pairing_notice = None
         try:
             self.stored = self.store.load()
         except (OSError, RuntimeError, ValueError):
             self.stored = {}
-        self.pairing = self.stored.get("pairing") or new_pairing()
+            self.pairing_notice = "本机配对记录无法读取；请首次通过 USB 重新配对，再使用 Wi-Fi"
+        saved_pairing = self.stored.get("pairing")
+        self.pairing_ready = valid_pairing(saved_pairing)
+        self.pairing = dict(saved_pairing) if self.pairing_ready else new_pairing()
+        if not self.pairing_ready and self.pairing_notice is None:
+            self.pairing_notice = ("本机配对记录无效" if saved_pairing is not None else "本机尚无配对记录") + "；请首次通过 USB 配对"
+        self.wifi_epoch = None
+        self.wifi_stage = "idle"
+        self.wifi_sync_info = {}
+        self.wifi_start_error = False
+        self.wifi_wait_timer = QtCore.QTimer(self)
+        self.wifi_wait_timer.setSingleShot(True)
+        self.wifi_wait_timer.setInterval(12000)
+        self.wifi_wait_timer.timeout.connect(self._wifi_wait_elapsed)
         self.actions = []
         layout = QtWidgets.QVBoxLayout(self)
-        usb = QtWidgets.QGroupBox("隔离 USB：配网、配对和串口 EEG")
+        usb = QtWidgets.QGroupBox("数据连接：Wi-Fi / 隔离 USB")
         grid = QtWidgets.QGridLayout(usb)
         self.com = QtWidgets.QComboBox()
         self.baud = QtWidgets.QComboBox()
@@ -39,16 +53,19 @@ class ConnectionPanel(QtWidgets.QWidget):
         grid.addWidget(self.baud, 0, 2)
         grid.addWidget(refresh, 0, 3)
         grid.addWidget(self.connect_button, 1, 0, 1, 4)
-        self.usb_status = QtWidgets.QLabel("USB 未连接；请选择串口后点击连接并配对")
+        self.usb_status = QtWidgets.QLabel("USB 未连接；已配对设备可直接选择 Wi-Fi" if self.pairing_ready else "USB 未连接；" + self.pairing_notice)
         self.usb_status.setWordWrap(True)
         grid.addWidget(self.usb_status, 2, 0, 1, 4)
         self.mode = QtWidgets.QComboBox()
         self.mode.addItem("Wi-Fi（TCP）", "wifi")
         self.mode.addItem("USB 串口（关闭 Wi-Fi）", "serial")
+        self.mode.setToolTip("选择后立即切换；已配对且板子无线已开启时，Wi-Fi 无需 USB")
+        self.mode.activated.connect(self.apply_mode)
         grid.addWidget(self.mode, 3, 0, 1, 2)
         grid.addWidget(self.button("应用数据模式", self.apply_mode), 3, 2, 1, 2)
         layout.addWidget(usb)
         layout.addWidget(owner._build_gain_group())
+        layout.addWidget(owner._build_acquisition_group())
 
         wifi = QtWidgets.QGroupBox("USB 下发 Wi-Fi：无需修改源码或烧录")
         form = QtWidgets.QGridLayout(wifi)
@@ -107,7 +124,7 @@ class ConnectionPanel(QtWidgets.QWidget):
         self.operation_status = QtWidgets.QLabel("首次配网/验证时请断开人体电极；不要旁路板上隔离。")
         self.operation_status.setWordWrap(True)
         layout.addWidget(self.operation_status)
-        self.wifi_activate_button = self.button("启用 Wi-Fi 数据模式", self.activate_wifi_mode)
+        self.wifi_activate_button = self.button("连接 Wi-Fi EEG", self.activate_wifi_mode)
         layout.addWidget(self.wifi_activate_button)
         self.device_log = QtWidgets.QPlainTextEdit()
         self.device_log.setReadOnly(True)
@@ -144,7 +161,7 @@ class ConnectionPanel(QtWidgets.QWidget):
             action.setEnabled(not self.busy)
         for action in (self.hotspot_start, self.hotspot_stop, self.hotspot_read):
             action.setEnabled(not self.busy and self.hotspot_available)
-        self.wifi_activate_button.setEnabled(not self.busy and self.session is not None and self.session.connected)
+        self.wifi_activate_button.setEnabled(not self.busy)
         self.mode.setEnabled(not self.busy)
         self.com.setEnabled(not self.busy and self.session is None)
         self.baud.setEnabled(not self.busy and self.session is None)
@@ -194,6 +211,8 @@ class ConnectionPanel(QtWidgets.QWidget):
                 session.open()
                 session.manage("pair", **self.pairing)
                 self.stored["pairing"] = self.pairing
+                self.pairing_ready = True
+                self.pairing_notice = None
                 warning = None
                 try:
                     self.store.save(self.stored)
@@ -209,24 +228,166 @@ class ConnectionPanel(QtWidgets.QWidget):
         self.work("USB 配对", connect)
 
     def activate_wifi_mode(self):
-        if self.session is None or not self.session.connected:
-            self.operation_status.setText("请先连接 USB，再启用设备 Wi-Fi 数据模式")
-            return
         self.mode.setCurrentIndex(self.mode.findData("wifi"))
         self.apply_mode()
 
-    def apply_mode(self):
+    def apply_mode(self, _index=None):
+        if self.busy or self.closed:
+            return
         selected = self.mode.currentData()
-        self.owner._pause_transport_output()
         session = self.session
-        if selected == "wifi" and (session is None or not session.connected):
+        usb_online = session is not None and session.connected
+        if selected == "serial" and not usb_online:
+            self.mode.setCurrentIndex(self.mode.findData(self.owner.data_transport))
+            self.operation_status.setText("串口模式需要连接 USB；当前无线接收保持不变")
+            return
+        receiver = self.owner.receiver
+        active = (self.owner.data_transport == selected and receiver is not None and receiver.is_alive())
+        if active and selected == "wifi" and self.owner.connected and self.owner.has_valid_eeg:
+            self.handle_wifi_event("batch", {})
+            return
+        if selected == "wifi" and not self.pairing_ready and not usb_online:
+            self.operation_status.setText(self.pairing_notice or "请首次通过 USB 配对")
+            self.wifi_status.setText("无线：" + self.operation_status.text())
+            return
+        if active and (selected == "serial" or not usb_online or session.last_status.get("mode") == "wifi"):
+            if selected == "wifi":
+                previous_discovery = self.owner.discovery
+                self.owner._ensure_wifi_discovery()
+                epoch = self.owner.active_receiver_epoch
+                if (self.wifi_epoch is not epoch or self.wifi_stage == "idle"
+                        or self.owner.discovery is not previous_discovery):
+                    self.begin_wifi_wait(epoch)
+                elif self.wifi_stage != "error":
+                    self._show_wifi_progress()
+            return
+        self.owner._pause_transport_output()
+        if selected == "wifi" and (not usb_online or session.last_status.get("mode") == "wifi"):
             self.owner._activate_transport("wifi")
             return
         def change():
-            link = self.require_session()
-            link.manage("mode", mode=selected, timeout=4)
-            return {"activate": selected}
+            if self.session is not session or not session.connected:
+                raise RuntimeError("USB 会话已变化，请重新选择数据模式")
+            reply = session.manage("mode", mode=selected, timeout=4)
+            if not isinstance(reply, dict) or reply.get("mode") != selected:
+                raise RuntimeError("设备未确认目标数据模式，请查询状态后重试")
+            return {"activate": selected, "source_session": session}
         self.work("切换数据模式", change)
+
+    def begin_wifi_wait(self, epoch):
+        self.wifi_epoch = epoch
+        self.wifi_sync_info = {}
+        self.wifi_start_error = False
+        self.wifi_stage = "waiting"
+        self.wifi_wait_timer.stop()
+        if not self.pairing_ready:
+            self.wifi_status.setText("无线：" + (self.pairing_notice or "请首次通过 USB 配对"))
+            self.operation_status.setText(self.wifi_status.text())
+            return
+        self.wifi_status.setText("Wi-Fi：正在启动监听；等待已配对设备发现、校时和 EEG")
+        self._show_wifi_progress()
+        self.wifi_wait_timer.start()
+
+    def _show_wifi_progress(self):
+        if self.owner.connected:
+            self.operation_status.setText("TCP 已连接，正在等板子发送首批 EEG")
+        elif self.wifi_stage == "pairing_mismatch":
+            self.operation_status.setText(
+                f"收到 {self.wifi_sync_info['host']} 的发现请求，但配对校验失败。"
+                "若这是本机的板子，请 USB 连接并配对一次，再选择 Wi-Fi。")
+        elif self.wifi_stage == "sync":
+            host = self.wifi_sync_info.get("host", "--")
+            error = self.wifi_sync_info.get("error")
+            self.operation_status.setText(f"已发现 {host}，正在校时 UDP 1235" +
+                                          (f"。{error}" if error else "。"))
+        elif self.wifi_stage == "waiting_eeg":
+            self.operation_status.setText(f"校时已通过，正在等板子连入 TCP {self.owner.port}")
+        else:
+            self.operation_status.setText(
+                f"等待已配对板子的发现请求（UDP {self.owner.discovery_port}）。"
+                "板子连上热点后会主动发送，Monitor 正在监听。")
+
+    def cancel_wifi_wait(self):
+        self.wifi_wait_timer.stop()
+        self.wifi_epoch = None
+        self.wifi_stage = "idle"
+
+    def _wifi_wait_elapsed(self):
+        if (self.closed or self.owner.data_transport != "wifi" or self.wifi_stage in {"eeg", "error"}
+                or self.wifi_epoch is not self.owner.active_receiver_epoch):
+            return
+        if self.wifi_stage == "pairing_mismatch":
+            self._show_wifi_progress()
+            return
+        self.wifi_status.setText("Wi-Fi：仍未收到 EEG，后台继续等待")
+        if self.owner.connected:
+            self.operation_status.setText("TCP 已连接但尚未收到有效 EEG；请检查 ADS 是否运行及固件采集状态。后台继续等待。")
+        elif self.wifi_stage == "sync":
+            error = self.wifi_sync_info.get("error") or "尚未取得有效校时测量"
+            local = self.wifi_sync_info.get("sync_details", {}).get("local_address")
+            route = f"；本机校时源地址 {local}" if local else ""
+            self.operation_status.setText(f"设备已发现，但校时尚未完成：{error}{route}；请检查双向 UDP 1235 通信及热点/路由。后台自动重试。")
+        elif self.wifi_stage == "waiting_eeg":
+            self.operation_status.setText(f"设备已发现且校时完成，但 EEG 尚未接入；请检查 TCP {self.owner.port} 和监听地址。后台继续等待。")
+        else:
+            self.operation_status.setText("还未收到已配对设备的发现请求。请检查板端 IP、配对记录、热点网段，以及 UDP 1236 的防火墙或 VPN 路由。")
+
+    def handle_wifi_event(self, kind, result):
+        if self.owner.data_transport != "wifi":
+            return
+        if kind == "receiver":
+            state = result["state"]
+            if state == "error":
+                self.wifi_start_error = True
+                self.wifi_stage = "error"
+                self.wifi_wait_timer.stop()
+                self.wifi_status.setText("Wi-Fi：" + result["message"])
+                self.operation_status.setText("无线接收失败：" + result["message"] + "；请检查监听地址/端口是否被其他程序占用，再重选 Wi-Fi")
+            elif state == "listening" and not self.wifi_start_error:
+                if self.pairing_ready:
+                    self.wifi_status.setText(f"Wi-Fi：TCP 监听已就绪（端口 {result.get('port', self.owner.port)}）；等待设备发现、校时和 EEG")
+                else:
+                    self.wifi_status.setText("TCP 监听已就绪；" + (self.pairing_notice or "请首次通过 USB 配对"))
+            elif state == "connected":
+                self.wifi_stage = "waiting_eeg"
+                self.wifi_status.setText("Wi-Fi：TCP 已连接，等待首批 EEG 数据")
+                self.operation_status.setText("TCP 已连接，正在等板子发送首批 EEG")
+        elif kind == "discovery_rejected":
+            if not self.owner.connected and self.wifi_stage in {"waiting", "pairing_mismatch"}:
+                self.wifi_stage = "pairing_mismatch"
+                self.wifi_sync_info = result
+                self.wifi_status.setText(f"已收到发现请求，配对校验失败 | {result['host']}")
+                self._show_wifi_progress()
+        elif kind == "discovery_error":
+            self.wifi_stage = "error"
+            self.wifi_wait_timer.stop()
+            self.operation_status.setText(f"认证发现不可用：{result['error']}；请检查 UDP {self.owner.discovery_port} 是否被其他 Monitor 占用，再重选 Wi-Fi")
+            self.wifi_status.setText("Wi-Fi：认证发现失败；" + result["error"])
+        elif kind == "discovery":
+            self.wifi_sync_info = result
+            if self.owner.connected and self.owner.has_valid_eeg:
+                self.handle_wifi_event("batch", {})
+            elif not self.owner.connected:
+                self.wifi_stage = "waiting_eeg" if result.get("synchronized") else "sync"
+                self._show_wifi_progress()
+                error = result.get("error")
+                phase = "已同步，等待 EEG" if result.get("synchronized") else (
+                    "尚未完成，自动重试" if error else "正在同步")
+                local = result.get("sync_details", {}).get("local_address")
+                self.wifi_status.setText(f"已发现设备 {result['host']}；校时 {phase}" +
+                                        ("；" + error if error else "") +
+                                        (f"；本机源地址 {local}" if local else ""))
+        elif kind == "peer" and not result["connected"]:
+            self.begin_wifi_wait(self.owner.active_receiver_epoch)
+            if self.pairing_ready:
+                self.wifi_status.setText("Wi-Fi：连接已断开，继续监听并等待设备重连")
+        elif kind == "batch":
+            first_batch = self.wifi_stage != "eeg"
+            self.wifi_stage = "eeg"
+            self.wifi_wait_timer.stop()
+            self.wifi_status.setText(f"Wi-Fi EEG 接收正常 | 设备 {self.owner.peer_ip or '--'}")
+            if first_batch:
+                self.operation_status.setText("Wi-Fi EEG 已接入；可直接使用，无需 USB 管理连接")
 
     def copy_personal(self):
         if QtWidgets.QMessageBox.question(self, "授权读取", "允许读取电脑当前个人 Wi-Fi 的 SSID/密码用于 USB 配网？校园网企业/网页登录不能直接复制。") != QtWidgets.QMessageBox.Yes:
@@ -317,8 +478,7 @@ class ConnectionPanel(QtWidgets.QWidget):
             if message:
                 self.device_log.appendPlainText(message)
         elif kind == "discovery":
-            self.wifi_status.setText(f"已发现设备 {result['host']}；校时 {'已同步' if result.get('synchronized') else '等待'}" +
-                                    ("；" + result["error"] if result.get("error") else ""))
+            self.handle_wifi_event(kind, result)
         elif kind == "usb_status":
             self.usb_status.setText(f"USB 已连接 | 设备 {result.get('device_id', '--')} | 实际 {result.get('mode', '--')} | ADS {'运行' if result.get('ads_running') else '未启动'} | Wi-Fi {result.get('ip', '--')} | 校时 {'就绪' if result.get('time_ready') else '等待'}")
         elif kind == "usb_sync" and "rtt_us" in result:
@@ -335,8 +495,15 @@ class ConnectionPanel(QtWidgets.QWidget):
             self.update_buttons()
         elif kind == "network_done":
             self.busy = False
+            data = result.get("result") or {}
+            if data.get("source_session") is not None and data["source_session"] is not self.session:
+                self.operation_status.setText("原 USB 会话已失效，未切换接收方式；请重新选择数据模式")
+                self.update_buttons()
+                return
             if "error" in result:
                 self.operation_status.setText(result["label"] + "失败：" + result["error"])
+                if result["label"] == "切换数据模式":
+                    self.mode.setCurrentIndex(self.mode.findData(self.owner.data_transport))
                 if result["label"] == "USB 配对":
                     self.usb_status.setText("USB 连接失败：" + result["error"])
                 elif (result["label"] == "切换数据模式" and result["error"] == "mode_busy_or_unavailable"
@@ -350,12 +517,13 @@ class ConnectionPanel(QtWidgets.QWidget):
                     # session. Replay it even if ADS startup prevents clock updates.
                     if self.session.connected:
                         self.handle("usb_status", {**self.session.last_status, "session": self.session})
+                        self.owner._ensure_wifi_discovery()
                     else:
                         self.handle("usb_error", {"error": "连接在配对完成前已中断", "session": self.session})
                 elif result["label"] == "断开 USB":
                     self.usb_status.setText("USB 已断开，可重新连接并配对")
                 if data.get("network_verified"):
-                    self.operation_status.setText("网络已验证并保存；验证结束后 Wi-Fi 已关闭。保持 USB 连接，点击下方“启用 Wi-Fi 数据模式”建立持续连接。")
+                    self.operation_status.setText("网络已验证并保存；验证结束后 Wi-Fi 已关闭。保持 USB 连接，选择 Wi-Fi 或点击“连接 Wi-Fi EEG”开启持续连接。")
                     self.wifi_status.setText("Wi-Fi：网络验证通过，尚未启用 Wi-Fi 数据模式")
                 if data.get("warning"):
                     self.operation_status.setText(self.operation_status.text() + "；" + data["warning"])
@@ -386,12 +554,12 @@ class ConnectionPanel(QtWidgets.QWidget):
                 if "activate" in data:
                     self.owner._activate_transport(data["activate"])
                     if data["activate"] == "wifi":
-                        self.operation_status.setText("已启用 Wi-Fi 数据模式；等待设备取得 IP、校时和 EEG 数据")
-                        self.wifi_status.setText("Wi-Fi 数据模式已启用；等待设备发现与时钟同步")
+                        self.operation_status.setText("设备已确认 Wi-Fi 数据模式；等待设备取得 IP、认证发现、校时和 EEG 数据")
             self.update_buttons()
 
     def close(self):
         self.closed = True
+        self.cancel_wifi_wait()
         if self.session:
             self.session.close()
             self.session = None

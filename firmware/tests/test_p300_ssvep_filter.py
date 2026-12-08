@@ -20,7 +20,7 @@ class SsvepFilterTests(unittest.TestCase):
             self.assertLess(gain[5], .0001)
             self.assertGreater(gain[6], .95)
             self.assertAlmostEqual(gain[7], 2 ** -.5, delta=.001)
-        with self.assertRaisesRegex(ValueError, "180"):
+        with self.assertRaisesRegex(ValueError, "204"):
             RealtimeEegFilter._design_sos(FilterMode.SSVEP, 160)
 
     def test_ssvep_chunking_gap_reset_and_short_bypass(self):

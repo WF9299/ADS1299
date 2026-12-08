@@ -157,7 +157,7 @@ if ($wifi -match 'P300_WIFI_SSID|P300_WIFI_PASSWORD' -or $streamSource -match 'P
     throw 'Runtime networking must not consume hardcoded SSID/password/PC address.'
 }
 $main = Get-Content -LiteralPath (Join-Path $root 'main\main.c') -Raw
-if ($main.IndexOf('device_manager_start()') -gt $main.IndexOf('ads1299_init(') -or $main -match 'while\s*\(!native_wifi_is_connected') {
+if ($main.IndexOf('device_manager_start()') -gt $main.IndexOf('start_acquisition_with_retry(&board)') -or $main -match 'while\s*\(!native_wifi_is_connected') {
     throw 'USB management must start before ADS bring-up; no Wi-Fi blocking startup.'
 }
 Write-Host 'PASS: C5 dual-transport scope, R8 pins, dynamic network, IDF pin and protocol invariants'

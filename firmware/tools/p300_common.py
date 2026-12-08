@@ -164,6 +164,7 @@ def batch_to_record(batch: EegBatch, config: dict | None = None) -> dict:
         "markers": [int(value) for value in batch.markers],
         "eeg_type": int(config.get("eeg_type", 1)),
         "units": "uV",
+        "active_channel_mask": int(config.get("active_channel_mask",255)),
         "vref_v": float(config.get("vref_v", 4.5)),
         "pga_gain": float(config.get("pga_gain", 12.0)),
         **{key: config[key] for key in ("bias", "bias_mask", "bias_verified") if key in config},
@@ -190,7 +191,7 @@ def export_jsonl_to_json(source: Path | str, target: Path | str) -> int:
 def export_jsonl_to_csv(source: Path | str, target: Path | str) -> int:
     """Stream JSONL batches to one CSV row per sample and return row count."""
     rows = 0
-    header = ["timestamp", *(f"ch{index}_uv" for index in range(1, CHANNELS + 1)), "marker"]
+    header = ["timestamp", *(f"ch{index}_uv" for index in range(1, CHANNELS + 1)), "marker", "active_channel_mask"]
     with Path(source).open("r", encoding="utf-8") as input_file, Path(target).open(
         "w", encoding="utf-8", newline=""
     ) as output_file:
@@ -211,6 +212,6 @@ def export_jsonl_to_csv(source: Path | str, target: Path | str) -> int:
             for index, (sample, marker) in enumerate(zip(data, markers, strict=True)):
                 if not isinstance(sample, list) or len(sample) != CHANNELS:
                     raise ValueError(f"sample must contain {CHANNELS} channels at line {line_number}")
-                writer.writerow([timestamp + index / rate, *sample, int(marker)])
+                writer.writerow([timestamp + index / rate, *sample, int(marker), int(record.get("active_channel_mask",255))])
                 rows += 1
     return rows

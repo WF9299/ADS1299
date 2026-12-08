@@ -247,7 +247,7 @@ class P300ToolProtocolTests(unittest.TestCase):
         self.assertAlmostEqual(float(converted[1]), 375_000.0, places=3)
 
         record = batch_to_record(self.make_batch(), {"device": "BrainCo-Simulator", "eeg_type": 1})
-        self.assertEqual(list(record), ["data", "timestamp", "sampling_rate", "channels", "device", "batch", "markers", "eeg_type", "units", "vref_v", "pga_gain"])
+        self.assertEqual(list(record), ["data", "timestamp", "sampling_rate", "channels", "device", "batch", "markers", "eeg_type", "units", "active_channel_mask", "vref_v", "pga_gain"])
         self.assertEqual((record["units"], record["vref_v"], record["pga_gain"]), ("uV", 4.5, 12.0))
         self.assertEqual(len(record["data"]), 20)
         self.assertEqual(len(record["data"][0]), 8)
@@ -275,8 +275,8 @@ class P300ToolProtocolTests(unittest.TestCase):
             count = export_jsonl_to_csv(source, target)
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertEqual(count, 20)
-        self.assertEqual(lines[0], "timestamp,ch1_uv,ch2_uv,ch3_uv,ch4_uv,ch5_uv,ch6_uv,ch7_uv,ch8_uv,marker")
-        self.assertEqual(lines[4].rsplit(",", 1)[1], "1")
+        self.assertEqual(lines[0], "timestamp,ch1_uv,ch2_uv,ch3_uv,ch4_uv,ch5_uv,ch6_uv,ch7_uv,ch8_uv,marker,active_channel_mask")
+        self.assertEqual(lines[4].split(",")[-2:], ["1", "255"])
 
     def test_stream_config_aliases_match_firmware_fields(self) -> None:
         record = batch_to_record(
@@ -734,7 +734,10 @@ class P300ToolProtocolTests(unittest.TestCase):
             excitation_nv_peak=(1,) * 8,
         )
         calibration = ImpedanceCalibration.default()
-        self.assertEqual(recommend_bias_mask(result, calibration), 0xEB)
+        self.assertEqual(recommend_bias_mask(result, calibration), 0)
+        from dataclasses import replace
+        verified = replace(result, version=2, valid_mask=0xEB, stability=(.01,)*8, uncertainty=(.01,)*8)
+        self.assertEqual(recommend_bias_mask(verified, calibration), 0xE9)
         invalid = ImpedanceResultData(
             result.request_id,
             ImpedanceStatus.SAMPLE_TIMEOUT,
@@ -1355,7 +1358,7 @@ class P300ToolProtocolTests(unittest.TestCase):
         self.assertIsNotNone(output)
         self.assertEqual(list(output), [
             "data", "timestamp", "sampling_rate", "channels",
-            "device", "batch", "markers", "eeg_type",
+            "device", "batch", "markers", "eeg_type", "active_channel_mask",
         ])
         self.assertEqual(len(output["data"]), 200)
         self.assertTrue(all(len(row) == 8 for row in output["data"]))
@@ -1500,7 +1503,7 @@ class P300ToolProtocolTests(unittest.TestCase):
                 window._refresh_http_status()
                 self.assertTrue(window.http_button.isEnabled())
                 self.assertFalse(window.record_button.isEnabled())
-                self.assertIn("内部短接暂停", window.http_status.text())
+                self.assertIn("诊断模式暂停", window.http_status.text())
 
                 window._set_self_test_active(False)
                 window.connected = False

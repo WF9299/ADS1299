@@ -215,14 +215,15 @@ class ConnectionRecoveryTests(unittest.TestCase):
         activate.assert_not_called()
         panel.session.manage.assert_not_called()
         self.assertIn("验证结束后 Wi-Fi 已关闭", panel.operation_status.text())
-        self.assertIn("启用 Wi-Fi 数据模式", panel.operation_status.text())
+        self.assertIn("连接 Wi-Fi EEG", panel.operation_status.text())
         self.assertIn(result["warning"], panel.operation_status.text())
         self.assertTrue(panel.wifi_activate_button.isEnabled())
 
     def test_wifi_activation_button_sends_mode_before_starting_receiver(self):
         panel = self.panel
-        self.assertFalse(panel.wifi_activate_button.isEnabled())
-        panel.session = mock.Mock(connected=True)
+        self.assertTrue(panel.wifi_activate_button.isEnabled())
+        panel.session = mock.Mock(connected=True, last_status={"mode": "serial"})
+        panel.session.manage.return_value = {"mode": "wifi"}
         panel.mode.setCurrentIndex(panel.mode.findData("serial"))
         panel.update_buttons()
         with mock.patch.object(panel, "work", side_effect=lambda label, fn: fn()):

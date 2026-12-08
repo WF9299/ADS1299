@@ -122,6 +122,11 @@ class Analyzer:
             raw, banks = self.raw, self.filtered
         diagnostics, used, excluded = summarize(raw, self.sampling_rate, self.fullscale,
                                                self.config.candidates, self.config.channels)
+        mask=getattr(self,"active_channel_mask",255)
+        for channel in self.config.channels:
+            if not mask & (1<<(channel-1)):
+                if channel in used: used.remove(channel)
+                excluded[str(channel)]="Monitor已停用"
         return {"banks": [data.copy() for data in banks], "diagnostics": diagnostics,
                 "used": used, "excluded": excluded}
 

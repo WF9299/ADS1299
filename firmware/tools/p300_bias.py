@@ -210,24 +210,16 @@ def parse_bias_control_result(
 
 
 def recommend_bias_mask(impedance_result: object, calibration: object, max_ohm: float = 50_000.0) -> int:
-    """Return tested, non-open channels whose compensated electrode value is valid."""
-    if int(getattr(impedance_result, "status")) != 0:
-        return 0
-    flags = int(getattr(impedance_result, "flags"))
-    if flags & 0x03 != 0x03 or flags & 0x08:
-        return 0
-    tested_mask = int(getattr(impedance_result, "tested_mask"))
-    open_mask = int(getattr(impedance_result, "open_mask"))
-    nominal = tuple(getattr(impedance_result, "nominal_ohm"))
+    """Recommend only quality-verified channels inside the grading guard band."""
+    try:
+        from .p300_impedance_quality import assess_impedance
+    except ImportError:
+        from p300_impedance_quality import assess_impedance
     recommended = 0
     for channel in range(CHANNELS):
-        bit = 1 << channel
-        if not tested_mask & bit or open_mask & bit or nominal[channel] is None:
-            continue
-        estimate = calibration.estimate(channel, nominal[channel])
-        value = getattr(estimate, "display_ohm", None)
-        if value is not None and 0.0 <= float(value) <= float(max_ohm):
-            recommended |= bit
+        assessment = assess_impedance(impedance_result, calibration, channel)
+        if assessment.reliable and assessment.upper_ohm is not None and assessment.upper_ohm <= max_ohm:
+            recommended |= 1 << channel
     return recommended
 
 

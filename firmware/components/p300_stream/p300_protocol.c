@@ -294,7 +294,7 @@ p300_impedance_parse_status_t p300_parse_impedance_request(
     p300_impedance_request_t *request)
 {
     if (packet == NULL || request == NULL || packet_size != P300_IMPEDANCE_REQUEST_BYTES ||
-        packet[0] != 0xA5 || packet[1] != 0x51 || packet[2] != 1 ||
+        packet[0] != 0xA5 || packet[1] != 0x51 || (packet[2] < 1 || packet[2] > 3) ||
         packet[3] != P300_UDP_TYPE_IMPEDANCE_REQUEST) {
         return P300_IMPEDANCE_PARSE_DROP;
     }
@@ -304,8 +304,11 @@ p300_impedance_parse_status_t p300_parse_impedance_request(
 
     request->request_id = get_u32_be(&packet[4]);
     request->channel_mask = packet[8];
+    request->version = packet[2];
+    request->profile = packet[9];
     if (request->request_id == 0U || request->channel_mask == 0U ||
-        packet[9] != 0U || packet[10] != 0U || packet[11] != 0U) {
+        request->profile > 1U || (request->version == 1 && request->profile != 0) ||
+        packet[10] != 0U || packet[11] != 0U) {
         return P300_IMPEDANCE_PARSE_INVALID;
     }
     return P300_IMPEDANCE_PARSE_OK;
@@ -315,14 +318,17 @@ size_t p300_build_impedance_result(const p300_impedance_result_t *result,
                                    uint8_t *packet,
                                    size_t packet_size)
 {
-    if (result == NULL || packet == NULL || packet_size < P300_IMPEDANCE_RESULT_BYTES) {
+    if (result == NULL || packet == NULL) {
         return 0;
     }
-
-    memset(packet, 0, P300_IMPEDANCE_RESULT_BYTES);
+    const bool evidence = result->version == 3;
+    const bool quality = evidence || result->version == 2;
+    const size_t bytes = evidence ? P300_IMPEDANCE_EVIDENCE_RESULT_BYTES : quality ? P300_IMPEDANCE_QUALITY_RESULT_BYTES : P300_IMPEDANCE_RESULT_BYTES;
+    if (packet_size < bytes) return 0;
+    memset(packet, 0, bytes);
     packet[0] = 0xA5;
     packet[1] = 0x51;
-    packet[2] = 1;
+    packet[2] = quality ? result->version : 1;
     packet[3] = P300_UDP_TYPE_IMPEDANCE_RESULT;
     put_u32_be(&packet[4], result->request_id);
     packet[8] = (uint8_t)result->status;
@@ -335,8 +341,32 @@ size_t p300_build_impedance_result(const p300_impedance_result_t *result,
         put_u32_be(&packet[16 + channel * 4U], result->nominal_ohm[channel]);
         put_u32_be(&packet[48 + channel * 4U], result->excitation_nv_peak[channel]);
     }
-    put_u32_be(&packet[80], p300_crc32c(packet, 80));
-    return P300_IMPEDANCE_RESULT_BYTES;
+    if (quality) {
+        put_u32_be(&packet[80], result->frequency_millihz);
+        put_u32_be(&packet[84], result->mains_millihz);
+        packet[88] = result->valid_mask;
+        packet[89] = result->clipped_mask;
+        packet[91] = result->profile;
+        for (unsigned ch = 0; ch < 8; ++ch) {
+            put_u16_be(&packet[92 + 2*ch], result->reasons[ch]);
+            put_u16_be(&packet[108 + 2*ch], result->stability_permille[ch]);
+            put_u16_be(&packet[124 + 2*ch], result->uncertainty_permille[ch]);
+            put_u32_be(&packet[140 + 4*ch], result->noise_nv[ch]);
+            put_u32_be(&packet[172 + 4*ch], result->low_excitation_nv[ch]);
+            packet[204 + ch] = result->enhanced[ch];
+        }
+    }
+    if (evidence) {
+        memcpy(packet+212, result->dc_samples, 5);
+        packet[217]=result->fitted_mask; packet[218]=result->recheck_mask;
+        packet[219]=result->diagnostic_bias_mask; packet[220]=result->group_uncertain;
+        packet[221]=result->common_mask; packet[222]=result->quick_valid_mask;
+        packet[223]=result->observed_mask;
+        memcpy(packet+224,result->witness_mask,8);
+        for (unsigned ch=0;ch<8;++ch) put_u32_be(packet+232+4*ch,result->witness_peak_nv[ch]);
+    }
+    put_u32_be(&packet[bytes-4], p300_crc32c(packet, bytes-4));
+    return bytes;
 }
 
 p300_self_test_parse_status_t p300_parse_self_test_request(

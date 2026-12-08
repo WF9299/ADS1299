@@ -9,8 +9,10 @@ import threading
 import time
 try:
     from tools.p300_common import crc32c
+    from tools.p300_windows_network import set_ipv4_output_interface
 except ModuleNotFoundError:
     from p300_common import crc32c
+    from p300_windows_network import set_ipv4_output_interface
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -162,6 +164,7 @@ class P300MarkerClient:
         anchor_unix_time: bool = False,
         exchange=None,
         sync_ready=None,
+        wifi_route: tuple[int, str] | None = None,
     ) -> None:
         self.target = (host, port)
         self.sync_timeout_s = sync_timeout_s
@@ -170,6 +173,7 @@ class P300MarkerClient:
         self.anchor_unix_time = anchor_unix_time
         self.transport_exchange = exchange
         self.sync_ready = sync_ready
+        self.wifi_route = wifi_route
         self.sync_state = ClockSyncState()
         self._stop = threading.Event()
         self._sync_thread: threading.Thread | None = None
@@ -179,6 +183,20 @@ class P300MarkerClient:
         self._id_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="p300-marker")
         self.last_sync_error: str | None = None
+        self.last_sync_status = "waiting"
+        self.last_rtt_us: int | None = None
+        self.local_address: str | None = None
+        self._last_device_us: int | None = None
+        self.device_restarts = 0
+
+    @property
+    def running(self) -> bool:
+        return bool(self._sync_thread and self._sync_thread.is_alive() and not self._stop.is_set())
+
+    def sync_diagnostics(self) -> dict:
+        return {"status": self.last_sync_status, "error": self.last_sync_error,
+                "rtt_us": self.last_rtt_us, "local_address": self.local_address,
+                "running": self.running, "device_restarts": self.device_restarts}
 
     def __enter__(self) -> P300MarkerClient:
         self.start()
@@ -223,36 +241,94 @@ class P300MarkerClient:
             self._event_id = (self._event_id + 1) & 0xFFFFFFFF
             return self._event_id
 
+    def _receive_sync_reply(self, sock, sequence, t1):
+        # A delayed/duplicate reply must not consume the next request's only
+        # receive attempt, leaving every subsequent exchange one packet behind.
+        deadline = time.monotonic() + self.sync_timeout_s
+        while not self._stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("no matching SYNC_REPLY")
+            sock.settimeout(remaining)
+            reply = sock.recv(64)
+            t4 = monotonic_us()
+            try:
+                reply_sequence, echoed_t1, t2, t3 = parse_sync_reply(reply)
+            except ValueError:
+                continue
+            if reply_sequence != sequence or echoed_t1 != t1:
+                continue
+            if t3 < t2 or t4 < t1 or t4 - t1 < t3 - t2:
+                continue
+            return t2, t3, t4
+        raise OSError("clock synchronization stopped")
+
     def _sync_loop(self) -> None:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sync_socket:
-                self._sync_socket = sync_socket
-                sync_socket.connect(self.target)
-                sync_socket.settimeout(self.sync_timeout_s)
-                while not self._stop.is_set():
-                    cycle_start = time.monotonic()
-                    self.sync_state.expire_if_needed(cycle_start)
-                    self._sequence = (self._sequence + 1) & 0xFFFFFFFF
-                    t1 = monotonic_us()
-                    try:
-                        sync_socket.send(build_sync_request(self._sequence, t1))
-                        reply = sync_socket.recv(64)
-                        t4 = monotonic_us()
-                        sequence, echoed_t1, t2, t3 = parse_sync_reply(reply)
-                        if sequence != self._sequence or echoed_t1 != t1:
-                            raise ValueError("stale SYNC_REPLY")
-                        sync_socket.send(build_sync_result(sequence, t1, t2, t3, t4))
-                        accepted = self.sync_state.observe(t1, t2, t3, t4, time.monotonic())
-                        if accepted and self.anchor_unix_time:
-                            sync_socket.send(build_time_anchor(sequence, time.time_ns()//1000, monotonic_us()))
-                        self.last_sync_error = None
-                    except (OSError, ValueError) as error:
-                        if not self._stop.is_set():
-                            self.last_sync_error = str(error)
-                    period = 1.0 / self.sync_state.rate_hz()
-                    self._stop.wait(max(0.0, period - (time.monotonic() - cycle_start)))
-        finally:
-            self._sync_socket = None
+        retry_delay = .1
+        while not self._stop.is_set():
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sync_socket:
+                    self._sync_socket = sync_socket
+                    if self.wifi_route is not None:
+                        index, local_address = self.wifi_route
+                        set_ipv4_output_interface(sync_socket, index)
+                        sync_socket.bind((local_address, 0))
+                    sync_socket.connect(self.target)
+                    self.local_address = str(sync_socket.getsockname()[0])
+                    self.sync_state.reset()
+                    timeouts = 0
+                    while not self._stop.is_set():
+                        cycle_start = time.monotonic()
+                        self.sync_state.expire_if_needed(cycle_start)
+                        self._sequence = (self._sequence + 1) & 0xFFFFFFFF
+                        try:
+                            sync_socket.settimeout(self.sync_timeout_s)
+                            t1 = monotonic_us()
+                            sync_socket.send(build_sync_request(self._sequence, t1))
+                            t2, t3, t4 = self._receive_sync_reply(sync_socket, self._sequence, t1)
+                            timeouts = 0
+                            retry_delay = .1
+                            if self._last_device_us is not None and t3 < self._last_device_us:
+                                # EN/power resets ESP uptime even if DHCP reuses
+                                # the IP and this UDP socket remains alive.
+                                self.sync_state.reset()
+                                self.device_restarts += 1
+                            self._last_device_us = t3
+                            self.last_rtt_us = (t4 - t1) - (t3 - t2)
+                            if self.sync_state.observe(t1, t2, t3, t4, time.monotonic()):
+                                sync_socket.send(build_sync_result(self._sequence, t1, t2, t3, t4))
+                                if self.anchor_unix_time:
+                                    sync_socket.send(build_time_anchor(
+                                        self._sequence, time.time_ns()//1000, monotonic_us()))
+                                self.last_sync_error = None
+                                self.last_sync_status = "synchronized"
+                            else:
+                                self.last_sync_status = "rtt_rejected"
+                                self.last_sync_error = (
+                                    f"已收到校时回复，RTT {self.last_rtt_us/1000:.2f} ms 未通过质量检查"
+                                    f"（上限 {self.sync_state.max_rtt_us/1000:g} ms，且需接近最小 RTT）；自动重试")
+                        except TimeoutError:
+                            if self._stop.is_set():
+                                break
+                            self.last_sync_status = "timeout"
+                            self.last_sync_error = f"UDP {self.target[1]} 校时回复超时；自动重试"
+                            timeouts += 1
+                            if timeouts >= 5:
+                                # Reconnect so a hotspot/address/route change
+                                # cannot leave an old UDP source endpoint stuck.
+                                break
+                        period = 1.0 / self.sync_state.rate_hz()
+                        self._stop.wait(max(0.0, period - (time.monotonic() - cycle_start)))
+            except OSError as error:
+                if not self._stop.is_set():
+                    self.last_sync_status = "network_error"
+                    self.last_sync_error = f"校时网络错误：{error}；正在重新建立 UDP 连接"
+            finally:
+                self._sync_socket = None
+                self.sync_state.reset()
+            if not self._stop.is_set():
+                self._stop.wait(retry_delay)
+                retry_delay = min(1.0, retry_delay * 2)
 
     def send_marker(
         self,

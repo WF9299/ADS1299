@@ -1,6 +1,7 @@
-"""Non-blocking 200 ms HTTP JSON push support for the P300 monitor."""
+"""Non-blocking 200-sample HTTP JSON push support for the P300 monitor."""
 
 from __future__ import annotations
+from .p300_channels import active_mask, remapped_mask
 
 import ipaddress
 import json
@@ -160,7 +161,14 @@ def map_http_channels(payload: dict, settings: HttpPushSettings) -> dict:
     ):
         raise ValueError("通道映射需要8列原始EEG数据")
     mapping = settings.channel_map
-    return {**payload, "data": [[row[index - 1] for index in mapping] for row in data],
+    masks = {}
+    if "active_channel_mask" in payload:
+        source_mask = active_mask(payload)
+        if any(not source_mask & (1<<(source-1)) for source in mapping[6:]):
+            raise ValueError("HTTP复制源通道已停用")
+        masks = {"source_active_channel_mask":source_mask,
+                 "active_channel_mask":remapped_mask(source_mask,mapping)}
+    return {**payload, **masks, "data": [[row[index - 1] for index in mapping] for row in data],
             "channel_mode": settings.channel_mode, "channel_map": list(mapping)}
 
 
@@ -210,7 +218,7 @@ class HttpPacketAggregator:
             timestamp = float(record["timestamp"])
         except (KeyError, TypeError, ValueError):
             return None
-        if sampling_rate != 1000 or channels != CHANNELS:
+        if sampling_rate not in (250,500,1000) or channels != CHANNELS:
             return None
         if not isinstance(data, list) or not isinstance(markers, list):
             return None
@@ -229,7 +237,7 @@ class HttpPacketAggregator:
         return normalized_data, normalized_markers, sampling_rate, channels, device, timestamp
 
     def ingest(self, batch: EegBatch, record: dict) -> dict | None:
-        scale = (record.get("vref_v"), record.get("pga_gain"))
+        scale = (record.get("vref_v"), record.get("pga_gain"), record.get("active_channel_mask",255))
         if self._scale is not None and scale != self._scale:
             self.reset()
         self._scale = scale
@@ -283,6 +291,7 @@ class HttpPacketAggregator:
             "batch": True,
             "markers": self._markers,
             "eeg_type": 0,
+            **({"active_channel_mask":active_mask(record)} if "active_channel_mask" in record else {}),
         }
         self._clear_payload()
         return payload

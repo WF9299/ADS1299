@@ -17,6 +17,9 @@ NORMAL_CONFIG_ID = 1
 MAINS_STOP_LOW_HZ = 48.0
 MAINS_STOP_HIGH_HZ = 52.0
 MAINS_STOP_ORDER = 4
+HARMONIC_STOP_LOW_HZ = 98.0
+HARMONIC_STOP_HIGH_HZ = 102.0
+HARMONIC_STOP_ORDER = 4
 P300_LOW_HZ = 0.5
 P300_HIGH_HZ = 30.0
 P300_BANDPASS_ORDER = 4
@@ -24,6 +27,7 @@ P300_BANDPASS_ORDER = 4
 
 class FilterMode(str, Enum):
     RAW = "raw"
+    RAW_FULL = "raw_full"
     NOTCH_50 = "notch_50"
     P300 = "p300"
     P300_2_30 = "p300_2_30"
@@ -32,10 +36,11 @@ class FilterMode(str, Enum):
 
 FILTER_MODE_LABELS = {
     FilterMode.RAW: "原始（仅波形去直流）",
-    FilterMode.NOTCH_50: "48–52 Hz工频带阻",
-    FilterMode.P300: "P300 0.5–30 Hz + 工频抑制",
-    FilterMode.P300_2_30: "P300 2–30 Hz + 工频抑制",
-    FilterMode.SSVEP: "SSVEP 6–90 Hz + 50 Hz窄带阻（实时）",
+    FilterMode.RAW_FULL: "完全原始（保留直流）",
+    FilterMode.NOTCH_50: "50/100 Hz双带阻",
+    FilterMode.P300: "P300 0.5–30 Hz + 50/100 Hz抑制",
+    FilterMode.P300_2_30: "P300 2–30 Hz + 50/100 Hz抑制",
+    FilterMode.SSVEP: "SSVEP 6–90 Hz + 50/100 Hz抑制",
 }
 
 
@@ -91,13 +96,17 @@ class RealtimeEegFilter:
             raise FilterUnavailableError(
                 "SciPy不可用；请安装requirements-p300-tools.txt后启用显示滤波"
             )
-        if not np.isfinite(sample_rate_hz) or sample_rate_hz <= 2.0 * MAINS_STOP_HIGH_HZ:
-            raise ValueError("显示滤波要求sampling_rate大于104 Hz")
+        if not np.isfinite(sample_rate_hz) or sample_rate_hz <= 2.0 * HARMONIC_STOP_HIGH_HZ:
+            raise ValueError("含100 Hz带阻的显示滤波要求采样率大于204 Hz")
+
+        harmonic_stop = scipy_signal.butter(
+            HARMONIC_STOP_ORDER,
+            (HARMONIC_STOP_LOW_HZ, HARMONIC_STOP_HIGH_HZ),
+            btype="bandstop", fs=sample_rate_hz, output="sos",
+        )
 
         if mode == FilterMode.SSVEP:
-            if sample_rate_hz <= 180:
-                raise ValueError("SSVEP 6–90 Hz滤波要求采样率大于180 Hz")
-            # Same design edges/orders as filter_eeg.m; continuous causal SOS.
+            # Preserve the original filter_eeg.m edges/orders, then reject 100 Hz.
             # The SSVEP analysis program separately uses window-local filtfilt.
             narrow_stop = scipy_signal.butter(
                 2, (49.5, 50.5), btype="bandstop", fs=sample_rate_hz, output="sos"
@@ -105,7 +114,7 @@ class RealtimeEegFilter:
             bandpass = scipy_signal.butter(
                 4, (6.0, 90.0), btype="bandpass", fs=sample_rate_hz, output="sos"
             )
-            return np.vstack((narrow_stop, bandpass)).astype(np.float64, copy=False)
+            return np.vstack((narrow_stop, bandpass, harmonic_stop)).astype(np.float64, copy=False)
 
         mains_stop_sos = scipy_signal.butter(
             MAINS_STOP_ORDER,
@@ -115,7 +124,7 @@ class RealtimeEegFilter:
             output="sos",
         )
         if mode == FilterMode.NOTCH_50:
-            return np.asarray(mains_stop_sos, dtype=np.float64)
+            return np.vstack((mains_stop_sos, harmonic_stop)).astype(np.float64, copy=False)
         if mode in (FilterMode.P300, FilterMode.P300_2_30):
             low_hz = 2.0 if mode == FilterMode.P300_2_30 else P300_LOW_HZ
             bandpass_sos = scipy_signal.butter(
@@ -125,7 +134,7 @@ class RealtimeEegFilter:
                 fs=sample_rate_hz,
                 output="sos",
             )
-            return np.vstack((bandpass_sos, mains_stop_sos)).astype(np.float64, copy=False)
+            return np.vstack((bandpass_sos, mains_stop_sos, harmonic_stop)).astype(np.float64, copy=False)
         raise ValueError(f"filter mode {mode!s} does not use SOS coefficients")
 
     def _reset_for_boundary(
@@ -161,7 +170,7 @@ class RealtimeEegFilter:
             raise ValueError(f"expected Nx{self.channels} display samples")
         if not np.all(np.isfinite(data)):
             raise ValueError("display samples contain NaN or Inf")
-        if self._mode == FilterMode.RAW:
+        if self._mode in (FilterMode.RAW, FilterMode.RAW_FULL):
             return data.copy()
         if config_id != NORMAL_CONFIG_ID:
             if self.active or self._stream_id is not None:

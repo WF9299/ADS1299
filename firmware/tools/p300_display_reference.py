@@ -27,6 +27,7 @@ class DisplayReferenceProcessor:
         channel_mask: int = 0xFF,
     ) -> None:
         self.mode = ReferenceMode(mode)
+        self.active_channel_mask = 0xFF
         self.channel_mask = 0xFF
         self.set_channel_mask(channel_mask)
 
@@ -46,18 +47,21 @@ class DisplayReferenceProcessor:
 
     @property
     def selected_channels(self) -> tuple[int, ...]:
-        return tuple(index for index in range(CHANNELS) if self.channel_mask & (1 << index))
+        return tuple(index for index in range(CHANNELS) if self.channel_mask & self.active_channel_mask & (1 << index))
 
     def process(self, values: np.ndarray, config_id: int) -> np.ndarray:
         source = np.asarray(values, dtype=np.float64)
         if source.ndim != 2 or source.shape[1] != CHANNELS:
             raise ValueError(f"values must have shape (N, {CHANNELS})")
         output = source.copy()
-        if int(config_id) == CONFIG_INTERNAL_SHORT or self.mode == ReferenceMode.RAW:
+        if int(config_id) != 1 or self.mode == ReferenceMode.RAW or len(self.selected_channels)<2:
             return output
         selected = output[:, self.selected_channels]
         if self.mode == ReferenceMode.CAR:
             reference = np.mean(selected, axis=1, keepdims=True)
         else:
             reference = np.median(selected, axis=1, keepdims=True)
-        return output - reference
+        output -= reference
+        for ch in range(CHANNELS):
+            if not self.active_channel_mask & (1<<ch): output[:,ch]=0
+        return output

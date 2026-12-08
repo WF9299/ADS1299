@@ -2,8 +2,11 @@
 from __future__ import annotations
 import asyncio
 import ctypes
+import ipaddress
 import json
 import os
+import socket
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -17,16 +20,22 @@ def open_hotspot_settings():
         raise NetworkUnavailableError("共享助手仅适用于 Windows")
     os.startfile("ms-settings:network-mobilehotspot")
 
-def network_interfaces() -> list[dict]:
+def network_interfaces(*, hotspot_only: bool = False) -> list[dict]:
     if sys.platform != "win32":
         return []
+    adapters = "Get-NetAdapter"
+    if hotspot_only:
+        adapters += " -InterfaceDescription '*Wi-Fi Direct*' -ErrorAction SilentlyContinue"
     script = (
-        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Get-NetAdapter | ForEach-Object { "
-        "$a=$_; $ips=@(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 "
-        "-ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -notlike '169.254.*'} | "
-        "Select-Object -ExpandProperty IPAddress); if ($ips.Count -gt 0) { "
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
+        f"{adapters} | ForEach-Object {{ "
+        "$a=$_; $ipInfo=@(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 "
+        "-ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -notlike '169.254.*'}); "
+        "if ($ipInfo.Count -gt 0) { "
         "[pscustomobject]@{name=$a.Name;description=$a.InterfaceDescription;status=[string]$a.Status;"
-        "addresses=$ips;hotspot_candidate=($a.InterfaceDescription -like '*Wi-Fi Direct*')} } } | ConvertTo-Json -Compress"
+        "addresses=@($ipInfo | Select-Object -ExpandProperty IPAddress); "
+        "interface_index=[int]$a.ifIndex; ipv4=@($ipInfo | Select-Object IPAddress,PrefixLength); "
+        "hotspot_candidate=($a.InterfaceDescription -like '*Wi-Fi Direct*')} } } | ConvertTo-Json -Compress -Depth 4"
     )
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                             capture_output=True, timeout=15, creationflags=0x08000000)
@@ -37,6 +46,28 @@ def network_interfaces() -> list[dict]:
         return []
     parsed = json.loads(text)
     return parsed if isinstance(parsed, list) else [parsed]
+
+def hotspot_route_for_peer(host: str, adapters: list[dict]) -> tuple[int, str] | None:
+    """Select an on-link address only on an active Wi-Fi Direct adapter."""
+    peer = ipaddress.IPv4Address(host)
+    routes = set()
+    for adapter in adapters:
+        if not adapter.get("hotspot_candidate") or adapter.get("status") != "Up":
+            continue
+        for address in adapter["ipv4"]:
+            local = ipaddress.IPv4Interface((address["IPAddress"], address["PrefixLength"]))
+            if (peer in local.network and peer not in
+                    (local.ip, local.network.network_address, local.network.broadcast_address)):
+                routes.add((adapter["interface_index"], str(local.ip)))
+    return next(iter(routes)) if len(routes) == 1 else None
+
+
+def set_ipv4_output_interface(sock: socket.socket, index: int) -> None:
+    if sys.platform == "win32":
+        # Winsock IP_UNICAST_IF takes the interface index in network byte order.
+        sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_UNICAST_IF", 31),
+                        struct.pack("!I", index))
+
 
 def parse_personal_wifi_profile(xml: str) -> dict:
     document = ET.fromstring(xml)

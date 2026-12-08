@@ -13,6 +13,7 @@ extern "C" {
 #define EEG_ACQ_CHANNEL_COUNT 8
 #define EEG_ACQ_CONFIG_NORMAL 1U
 #define EEG_ACQ_CONFIG_INTERNAL_SHORT 2U
+#define EEG_ACQ_CONFIG_INTERNAL_TEST 3U
 #define EEG_ACQ_MODE_SETTLE_SAMPLES 200U
 
 typedef enum {
@@ -60,6 +61,22 @@ typedef struct {
     uint16_t sample_count;
     uint32_t nominal_ohm[EEG_ACQ_CHANNEL_COUNT];
     uint32_t excitation_nv_peak[EEG_ACQ_CHANNEL_COUNT];
+    uint8_t profile;
+    uint8_t valid_mask;
+    uint8_t clipped_mask;
+    uint32_t frequency_millihz;
+    uint32_t mains_millihz;
+    uint16_t reasons[8];
+    uint16_t stability_permille[8];
+    uint16_t uncertainty_permille[8];
+    uint32_t noise_nv[8];
+    uint32_t low_excitation_nv[8];
+    uint8_t enhanced[8];
+    /* v3 evidence: fitted != trustworthy, and a DC alarm need not invalidate the AC fit. */
+    uint8_t dc_samples[5], fitted_mask, recheck_mask, diagnostic_bias_mask;
+    uint8_t group_uncertain, common_mask, quick_valid_mask, observed_mask;
+    uint8_t witness_mask[8];
+    uint32_t witness_peak_nv[8];
 } eeg_acq_impedance_result_t;
 
 typedef struct {
@@ -99,12 +116,24 @@ typedef enum {
     EEG_ACQ_GAIN_SWITCH_RESTORE_FAILED = 5,
     EEG_ACQ_GAIN_SWITCH_INTERNAL_ERROR = 6,
 } eeg_acq_gain_switch_status_t;
+uint16_t eeg_acq_get_sample_rate(void);
+uint16_t eeg_acq_get_normal_sample_rate(void);
+uint8_t eeg_acq_get_active_mask(void);
+uint8_t eeg_acq_get_normal_channel_mask(void);
+uint8_t eeg_acq_get_test_frequency(void);
+uint8_t eeg_acq_get_test_amplitude(void);
+eeg_acq_gain_switch_status_t eeg_acq_set_acquisition(uint16_t rate, uint8_t mask);
+eeg_acq_mode_switch_status_t eeg_acq_set_internal_test(uint8_t frequency, uint8_t amplitude);
 uint8_t eeg_acq_get_normal_gain(void);
 uint8_t eeg_acq_get_gain(void);
 bool eeg_acq_gain_is_verified(void);
 eeg_acq_gain_switch_status_t eeg_acq_set_normal_gain(uint8_t target_gain);
 esp_err_t eeg_acq_measure_impedance(uint8_t channel_mask,
                                     eeg_acq_impedance_result_t *result);
+esp_err_t eeg_acq_measure_impedance_version(uint8_t channel_mask, uint8_t profile, uint8_t version,
+                                            eeg_acq_impedance_result_t *result);
+esp_err_t eeg_acq_measure_impedance_profile(uint8_t channel_mask, uint8_t profile,
+                                            eeg_acq_impedance_result_t *result);
 
 #ifdef __cplusplus
 }

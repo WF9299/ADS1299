@@ -110,6 +110,7 @@ class SignalQualityAnalyzer:
         self.last_reset_reason = reason
         self.error: str | None = None
         self.bypassed = False
+        self.active_mask = 255
 
     def ingest_batch(
         self,
@@ -117,6 +118,7 @@ class SignalQualityAnalyzer:
         sample_rate_hz: int,
         vref_v: float = 4.5,
         pga_gain: float = 12.0,
+        active_channel_mask: int = 255,
     ) -> None:
         try:
             rate = int(sample_rate_hz)
@@ -152,6 +154,7 @@ class SignalQualityAnalyzer:
         if boundary_reason is not None:
             self.reset(boundary_reason)
 
+        self.active_mask = active_channel_mask
         self._stream_id = stream_id
         self._config_id = config_id
         self._sample_rate_hz = rate
@@ -226,6 +229,8 @@ class SignalQualityAnalyzer:
                     float(dc[channel]), float(rms[channel]), float(peak_to_peak[channel]),
                     float(mains[channel]), int(clipped[channel]),
                 )
+                if not self.active_mask & (1 << channel):
+                    grade, reasons = QualityGrade.COLLECTING, ("已停用",)
                 channels.append(ChannelQualityMetrics(
                     dc_mv=float(dc[channel]) / 1000.0,
                     peak_fs_percent=float(peak_fs[channel]),
@@ -236,7 +241,7 @@ class SignalQualityAnalyzer:
                     grade=grade,
                     reasons=reasons,
                 ))
-            overall = max((item.grade for item in channels), key=rank.__getitem__)
+            overall = max((item.grade for ch,item in enumerate(channels) if self.active_mask & (1 << ch)), key=rank.__getitem__, default=QualityGrade.COLLECTING)
             snapshot = SignalQualitySnapshot(True, self.sample_count, tuple(channels), overall)
         self._cached_snapshot = snapshot
         self._last_snapshot_time = current_time
@@ -268,12 +273,14 @@ class DisplaySignalQualityAnalyzer:
         self.last_reset_reason = reason
         self.error: str | None = None
         self.bypassed = False
+        self.active_mask = 255
 
     def ingest_batch(
         self,
         batch: EegBatch,
         sample_rate_hz: int,
         display_values: np.ndarray,
+        active_channel_mask: int = 255,
     ) -> None:
         try:
             rate = int(sample_rate_hz)
@@ -314,6 +321,7 @@ class DisplaySignalQualityAnalyzer:
         if boundary_reason is not None:
             self.reset(boundary_reason)
 
+        self.active_mask = active_channel_mask
         self._stream_id = stream_id
         self._config_id = config_id
         self._sample_rate_hz = rate
@@ -362,7 +370,7 @@ class DisplaySignalQualityAnalyzer:
                     rms_uv=float(rms[channel]),
                     peak_to_peak_uv=float(peak_to_peak[channel]),
                     mains_50hz_uv=float(mains[channel]),
-                    grade=self._mains_grade(float(mains[channel])),
+                    grade=self._mains_grade(float(mains[channel])) if self.active_mask & (1 << channel) else QualityGrade.COLLECTING,
                 )
                 for channel in range(CHANNELS)
             )
@@ -371,7 +379,7 @@ class DisplaySignalQualityAnalyzer:
                 QualityGrade.WARN: 1,
                 QualityGrade.BAD: 2,
             }
-            overall = max((item.grade for item in channels), key=rank.__getitem__)
+            overall = max((item.grade for ch,item in enumerate(channels) if self.active_mask & (1 << ch)), key=rank.__getitem__, default=QualityGrade.COLLECTING)
             snapshot = DisplaySignalQualitySnapshot(
                 True, self.sample_count, channels, overall
             )

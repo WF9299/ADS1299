@@ -34,6 +34,9 @@ from tools.p300_impedance import (
     ImpedanceStatus,
     build_impedance_report,
 )
+from tools.p300_impedance_quality import assess_impedance
+from tools.p300_live_contact import LiveContactAnalyzer
+from tools.p300_recording import CAPTURE_DIR, start_recording
 from tools.p300_http_push import (
     HTTP_CHANNEL_MODES,
     HTTP_CHANNEL_MODE_SIX,
@@ -77,6 +80,7 @@ from tools.p300_signal_quality import (
     SignalQualityAnalyzer,
     mains_suppression_db,
 )
+from tools.p300_channels import active_mask
 from tools.p300_serial import SerialReceiver
 from tools.p300_discovery import DiscoveryServer
 from tools.p300_gain import GAINS, GainControlClient, GainResultData, GainSetOutcome, GainStatus
@@ -85,6 +89,7 @@ from tools.p300_tx_control import TxControlClient, TxResultData, TxSetOutcome, T
 try:
     from PyQt5 import QtCore, QtGui, QtWidgets
     import pyqtgraph as pg
+    from tools.p300_acquisition_ui import AcquisitionPanel, InternalSignalPage
 except ImportError:  # Keep --help and the protocol/data model importable without GUI extras.
     QtCore = QtGui = QtWidgets = pg = None
 
@@ -247,35 +252,6 @@ class MonitorDataModel:
         self.received_batches = 0
 
 
-class JsonlWriter(threading.Thread):
-    def __init__(self, path: Path) -> None:
-        super().__init__(name="p300-jsonl-writer", daemon=True)
-        self.path = path
-        self.queue: queue.Queue[dict | None] = queue.Queue(maxsize=2000)
-        self.dropped = 0
-        self.written = 0
-
-    def submit(self, record: dict) -> None:
-        try:
-            self.queue.put_nowait(record)
-        except queue.Full:
-            self.dropped += 1
-
-    def close(self) -> None:
-        self.queue.put(None)
-        self.join(timeout=3.0)
-
-    def run(self) -> None:
-        with self.path.open("a", encoding="utf-8") as output:
-            while True:
-                record = self.queue.get()
-                if record is None:
-                    output.flush()
-                    return
-                output.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
-                self.written += 1
-
-
 class TcpReceiver(threading.Thread):
     """Single-client TCP server that emits structured state, peer, config, and batch events."""
 
@@ -289,6 +265,12 @@ class TcpReceiver(threading.Thread):
         self.dropped_events = 0
         self.parser_errors = 0
         self.event_epoch = None
+        self.idle_timeout_s = 10.0
+        self.diagnostic_grace_until = 0.0
+
+    def allow_diagnostic_pause(self, seconds: float) -> None:
+        # A bounded exception for deliberate silence; EOF/socket errors still disconnect.
+        self.diagnostic_grace_until = time.monotonic() + seconds
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -331,15 +313,22 @@ class TcpReceiver(threading.Thread):
                         continue
                     except OSError:
                         break
+                    self.diagnostic_grace_until = 0.0
                     self.connection = connection
                     self._emit(("peer", {"connected": True, "host": address[0], "port": address[1]}))
                     self._state("connected", f"已连接 {address[0]}:{address[1]}")
                     parser = BatchStreamParser()
                     config_emitted = False
+                    last_eeg_at = time.monotonic()
+                    disconnect_reason = "连接断开"
                     try:
                         with connection:
                             connection.settimeout(0.5)
                             while not self._stop_event.is_set():
+                                now = time.monotonic()
+                                if now >= max(last_eeg_at + self.idle_timeout_s, self.diagnostic_grace_until):
+                                    disconnect_reason = "有效 EEG 数据超时，已释放旧 TCP 连接"
+                                    break
                                 try:
                                     chunk = connection.recv(4096)
                                 except TimeoutError:
@@ -347,6 +336,8 @@ class TcpReceiver(threading.Thread):
                                 if not chunk:
                                     break
                                 batches = parser.feed(chunk)
+                                if batches:
+                                    last_eeg_at = time.monotonic()
                                 if parser.config is not None and not config_emitted:
                                     self._emit(("config", parser.config))
                                     config_emitted = True
@@ -360,9 +351,10 @@ class TcpReceiver(threading.Thread):
                             self._state("error", f"连接错误: {error}")
                     finally:
                         self.connection = None
-                        self._emit(("peer", {"connected": False, "host": address[0], "port": address[1]}))
+                        self._emit(("peer", {"connected": False, "host": address[0], "port": address[1],
+                                             "reason": disconnect_reason}))
                         if not self._stop_event.is_set():
-                            self._state("listening", f"连接断开，继续监听 {self.host}:{self.bound_port}")
+                            self._state("listening", f"{disconnect_reason}，继续监听 {self.host}:{self.bound_port}")
         except OSError as error:
             if not self._stop_event.is_set():
                 self._state("error", f"TCP服务启动失败: {error}")
@@ -437,6 +429,7 @@ if QtWidgets is not None:
             self.http_aggregator = HttpPacketAggregator()
             self.http_sender: HttpJsonSender | None = None
             self.impedance_client: ImpedanceClient | None = None
+            self.live_contact = LiveContactAnalyzer()
             self.self_test_client: SelfTestClient | None = None
             self.gain_client: GainControlClient | None = None
             self.gain_pending = False
@@ -454,11 +447,18 @@ if QtWidgets is not None:
             self.bias_pending = False
             self.bias_last_request_id: int | None = None
             self.last_impedance_result: ImpedanceResultData | None = None
+            self._impedance_history = {}
+            self._impedance_render_key = None
             self.peer_ip: str | None = None
             self.peer_port: int | None = None
             self.connected = False
             self.has_valid_eeg = False
+            self.acquisition_pending = False
+            self.signal_active = False
+            self._acq_context = None
+            self._normal_acq_context = None
             self.impedance_active = False
+            self.impedance_request_id = None
             self.self_test_active = False
             self.self_test_pending = False
             self.self_test_pending_target: int | None = None
@@ -546,7 +546,9 @@ if QtWidgets is not None:
             for mode in FilterMode:
                 self.filter_combo.addItem(FILTER_MODE_LABELS[mode], mode.value)
             if not SCIPY_AVAILABLE:
-                for index in range(1, self.filter_combo.count()):
+                for index in range(self.filter_combo.count()):
+                    if self.filter_combo.itemData(index) in (FilterMode.RAW.value, FilterMode.RAW_FULL.value):
+                        continue
                     item = self.filter_combo.model().item(index)
                     if item is not None:
                         item.setEnabled(False)
@@ -590,7 +592,6 @@ if QtWidgets is not None:
             )
             self.self_test_banner.setVisible(False)
             wave_layout.addWidget(self.self_test_banner)
-            self._update_filter_status()
 
             self.plots, self.curves = [], []
             plot_font = QtGui.QFont()
@@ -621,6 +622,7 @@ if QtWidgets is not None:
                 self.curves.append(curve)
                 wave_layout.addWidget(plot, 1)
 
+            self._update_filter_status()
             self.side_panel = QtWidgets.QWidget()
             self.side_panel.setMinimumWidth(680)
             side_layout = QtWidgets.QVBoxLayout(self.side_panel)
@@ -701,6 +703,11 @@ if QtWidgets is not None:
             connection_scroll.setWidgetResizable(True)
             connection_scroll.setWidget(self.network_panel)
             self.tabs.addTab(connection_scroll, "连接/配网")
+            self.signal_panel = InternalSignalPage(self)
+            signal_scroll = QtWidgets.QScrollArea()
+            signal_scroll.setWidgetResizable(True)
+            signal_scroll.setWidget(self.signal_panel)
+            self.tabs.addTab(signal_scroll, "自检")
             side_layout.addWidget(self.tabs, 1)
 
         def _build_fft_tab(self) -> QtWidgets.QWidget:
@@ -720,15 +727,48 @@ if QtWidgets is not None:
             self.fft_peak = QtWidgets.QLabel("主峰：--")
             row.addStretch(1)
             layout.addLayout(row)
+            scale_row = QtWidgets.QHBoxLayout()
+            scale_row.addWidget(QtWidgets.QLabel("纵轴量程"))
+            self.fft_y_mode = QtWidgets.QComboBox()
+            self.fft_y_mode.addItem("自动", "auto")
+            self.fft_y_mode.addItem("手动", "manual")
+            scale_row.addWidget(self.fft_y_mode)
+            scale_row.addWidget(QtWidgets.QLabel("0 –"))
+            self.fft_y_max = QtWidgets.QDoubleSpinBox()
+            self.fft_y_max.setRange(0.1, 10_000_000.0)
+            self.fft_y_max.setDecimals(1)
+            self.fft_y_max.setSingleStep(10.0)
+            self.fft_y_max.setValue(100.0)
+            self.fft_y_max.setSuffix(" µV")
+            self.fft_y_max.setKeyboardTracking(False)
+            self.fft_y_max.setToolTip("手动显示上限；刻度直接以µV读取。输入后按Enter或移出输入框生效。")
+            scale_row.addWidget(self.fft_y_max)
+            self.fft_y_preset = QtWidgets.QComboBox()
+            self.fft_y_preset.addItem("快捷量程", None)
+            for upper in (10, 20, 50, 100, 200, 500, 1000):
+                self.fft_y_preset.addItem(f"0–{upper} µV", upper)
+            scale_row.addWidget(self.fft_y_preset)
+            scale_row.addStretch(1)
+            layout.addLayout(scale_row)
+            self.fft_peak.setWordWrap(True)
+            self.fft_peak.setToolTip("Hann窗校正后的单边峰值幅值，单位µV；滤波模式显示滤波后的幅值。")
             layout.addWidget(self.fft_peak)
+            self.fft_y_notice = QtWidgets.QLabel()
+            self.fft_y_notice.setWordWrap(True)
+            self.fft_y_notice.setStyleSheet("color:#c58b00")
+            self.fft_y_notice.hide()
+            layout.addWidget(self.fft_y_notice)
             self.spectrum = pg.PlotWidget(title="0–60 Hz FFT")
             self.spectrum.setTitle("0–60 Hz FFT", size="12pt")
             self.spectrum.setLabel(
-                "bottom", "Frequency", units="Hz", **{"font-size": "11pt"}
+                "bottom", "Frequency", units="Hz", **{"font-size": "11pt", "color": "#ffffff"}
             )
             self.spectrum.setLabel(
-                "left", "Magnitude", units="µV", **{"font-size": "11pt"}
+                "left", "幅值", units="µV", **{"font-size": "11pt", "color": "#ffffff"}
             )
+            self.spectrum.getAxis("left").enableAutoSIPrefix(False)
+            self.spectrum.setLogMode(x=False, y=False)
+            self.spectrum.setMouseEnabled(y=False)
             spectrum_font = QtGui.QFont()
             spectrum_font.setFamily("Microsoft YaHei UI")
             spectrum_font.setPointSize(10)
@@ -739,32 +779,127 @@ if QtWidgets is not None:
             self.spectrum.setXRange(0.0, 60.0, padding=0.0)
             self.fft_range_combo.currentIndexChanged.connect(lambda _index: self._refresh_spectrum())
             self.fft_channel.currentIndexChanged.connect(lambda _index: self._refresh_spectrum())
+            self.fft_y_mode.currentIndexChanged.connect(self._change_fft_y_range)
+            self.fft_y_max.valueChanged.connect(self._change_fft_y_range)
+            self.fft_y_preset.currentIndexChanged.connect(self._select_fft_y_preset)
             layout.addWidget(self.spectrum, 1)
             self.latest_values = QtWidgets.QLabel("CH1–CH8：--")
             self.latest_values.setWordWrap(True)
             layout.addWidget(self.latest_values)
+            self._change_fft_y_range()
             return tab
 
+        def _change_fft_y_range(self, _value=None) -> None:
+            manual = self.fft_y_mode.currentData() == "manual"
+            self.fft_y_max.setEnabled(manual)
+            self.fft_y_preset.setEnabled(manual)
+            self._refresh_spectrum()
+
+        def _select_fft_y_preset(self, _index: int) -> None:
+            upper = self.fft_y_preset.currentData()
+            if upper is not None:
+                self.fft_y_max.setValue(float(upper))
+                self.fft_y_preset.setCurrentIndex(0)
+
+        def _apply_fft_y_range(self, magnitude: np.ndarray | None = None) -> None:
+            highest = float(np.max(magnitude)) if magnitude is not None and len(magnitude) else 0.0
+            manual = self.fft_y_mode.currentData() == "manual"
+            upper = self.fft_y_max.value() if manual else max(0.1, highest * 1.1)
+            self.spectrum.setYRange(0.0, upper, padding=0.0)
+            clipped = manual and highest > upper
+            self.fft_y_notice.setText(
+                f"超出显示量程：最大幅值 {highest:.2f} µV，上限 {upper:g} µV；主峰数值仍为实际幅值。" if clipped else ""
+            )
+            self.fft_y_notice.setVisible(clipped)
+
         def _build_impedance_tab(self) -> QtWidgets.QWidget:
+            self.contact_tabs = QtWidgets.QTabWidget()
+            live_page = QtWidgets.QWidget()
+            layout = QtWidgets.QVBoxLayout(live_page)
+            self.live_contact_status = QtWidgets.QLabel("等待原始 EEG")
+            self.live_contact_status.setWordWrap(True)
+            layout.addWidget(self.live_contact_status)
+
+            self.live_contact_table = QtWidgets.QTableWidget(CHANNELS, 5)
+            self.live_contact_table.setHorizontalHeaderLabels(
+                ["通道", "接触指标", "50 Hz (µV)", "近满量程", "信号状态"]
+            )
+            self.live_contact_table.verticalHeader().hide()
+            self.live_contact_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+            self.live_contact_table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+            self.live_contact_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+            for channel in range(CHANNELS):
+                for column in range(5):
+                    item = QtWidgets.QTableWidgetItem(f"CH{channel + 1}" if column == 0 else "—")
+                    item.setTextAlignment(QtCore.Qt.AlignCenter)
+                    self.live_contact_table.setItem(channel, column, item)
+            layout.addWidget(self.live_contact_table, 1)
+
+            explanation = QtWidgets.QLabel(
+                "最近 1 秒原始 EEG 去直流后取 50 Hz 峰值。指标 = 1 + 50 Hz 幅值（µV）÷ 50。"
+                "此指标无单位，会随现场工频干扰变化。要估算 kΩ 或检查疑似脱落，请用「主动测量」。"
+            )
+            explanation.setWordWrap(True)
+            layout.addWidget(explanation)
+            self.contact_tabs.addTab(live_page, "实时接触")
+            active_page = QtWidgets.QScrollArea()
+            active_page.setWidgetResizable(True)
+            active_page.setWidget(self._build_active_impedance_page())
+            self.contact_tabs.addTab(active_page, "主动测量（kΩ）")
+            self.contact_tabs.currentChanged.connect(lambda _index: self._refresh_live_contact())
+            return self.contact_tabs
+
+        def _refresh_live_contact(self) -> None:
+            snapshot = self.live_contact.snapshot()
+            status = {
+                "waiting": "等待原始 EEG 连续接入",
+                "collecting": f"正在收集连续样本 {snapshot.sample_count}/{snapshot.rate_hz}",
+                "ready": f"实时更新 · 最近 1 秒 · {snapshot.rate_hz} SPS",
+                "stale": "已暂停更新：未收到新的原始 EEG",
+                "diagnostic": "诊断期间暂停实时接触指标，恢复正常 EEG 后自动更新",
+                "config": "当前采样率或增益配置无效",
+            }
+            self.live_contact_status.setText(status[snapshot.state])
+            channel_states = {
+                "measured": "已计算",
+                "saturated": "削顶",
+                "flat": "无变化",
+                "disabled": "通道关闭",
+            }
+            for row in range(CHANNELS):
+                metrics = snapshot.channels[row] if snapshot.channels else None
+                values = (
+                    f"{metrics.index:.3f}" if metrics and metrics.index is not None else "—",
+                    f"{metrics.amplitude_uv:.2f}" if metrics and metrics.amplitude_uv is not None else "—",
+                    f"{metrics.saturated_fraction:.2%}" if metrics and metrics.saturated_fraction is not None else "—",
+                    channel_states[metrics.state] if metrics else "—",
+                )
+                for column, value in enumerate(values, 1):
+                    self.live_contact_table.item(row, column).setText(value)
+
+        def _build_active_impedance_page(self) -> QtWidgets.QWidget:
             tab = QtWidgets.QWidget()
             layout = QtWidgets.QVBoxLayout(tab)
             row = QtWidgets.QHBoxLayout()
             self.impedance_button = QtWidgets.QPushButton("检测一次（8通道）")
             self.impedance_button.setEnabled(False)
             self.impedance_button.clicked.connect(self._start_impedance)
+            self.impedance_enhanced = QtWidgets.QCheckBox("增强检查（6/24 nA）")
+            self.impedance_enhanced.setToolTip("无需外部电阻；检查两档响应一致性，不标定绝对电流。低档无法确认时明确提示。")
+            row.addWidget(self.impedance_enhanced)
             self.impedance_save_result = QtWidgets.QPushButton("保存结果 JSON")
             self.impedance_save_result.setEnabled(False)
             self.impedance_save_result.clicked.connect(self._save_impedance_result)
             row.addWidget(self.impedance_button)
             row.addWidget(self.impedance_save_result)
             layout.addLayout(row)
-            self.impedance_status = QtWidgets.QLabel("等待有效EEG连接")
+            self.impedance_status = QtWidgets.QLabel("31.25 Hz接触阻抗估计：无需外部电阻校准；等待有效EEG连接")
             self.impedance_status.setWordWrap(True)
             layout.addWidget(self.impedance_status)
 
-            self.impedance_table = QtWidgets.QTableWidget(CHANNELS, 6)
+            self.impedance_table = QtWidgets.QTableWidget(CHANNELS, 9)
             self.impedance_table.setHorizontalHeaderLabels(
-                ["通道", "状态", "电极 kΩ", "原始 kΩ", "31.25Hz µV", "校准"]
+                ["通道", "状态", "电极 kΩ", "原始 kΩ", "激励 µV", "来源", "可信度", "稳定度", "较上次"]
             )
             self.impedance_table.verticalHeader().setVisible(False)
             self.impedance_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -772,11 +907,15 @@ if QtWidgets is not None:
             self.impedance_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
             for channel in range(CHANNELS):
                 self._set_table_item(channel, 0, f"CH{channel + 1}")
-                for column in range(1, 6):
+                for column in range(1, 9):
                     self._set_table_item(channel, column, "--")
             layout.addWidget(self.impedance_table, 1)
 
-            calibration_group = QtWidgets.QGroupBox("两点校准：板载4.99 kΩ不更换")
+            advanced = QtWidgets.QCheckBox("高级：外部电阻校准（可选，日常测量无需使用）")
+            layout.addWidget(advanced)
+            calibration_group = QtWidgets.QGroupBox("可选两点校准：板载4.99 kΩ不更换")
+            calibration_group.setVisible(False)
+            advanced.toggled.connect(calibration_group.setVisible)
             self.calibration_group = calibration_group
             calibration_layout = QtWidgets.QGridLayout(calibration_group)
             self.calibration_channel = QtWidgets.QComboBox()
@@ -894,11 +1033,20 @@ if QtWidgets is not None:
         def _build_record_tab(self) -> QtWidgets.QWidget:
             tab = QtWidgets.QWidget()
             layout = QtWidgets.QVBoxLayout(tab)
+            names = QtWidgets.QFormLayout()
+            self.record_subject = QtWidgets.QLineEdit()
+            self.record_subject.setPlaceholderText("例如 zxy")
+            self.record_project = QtWidgets.QLineEdit()
+            self.record_project.setPlaceholderText("例如 18HZ")
+            names.addRow("被试", self.record_subject)
+            names.addRow("项目", self.record_project)
+            layout.addLayout(names)
             self.record_button = QtWidgets.QPushButton("开始 JSONL 记录")
             self.record_button.clicked.connect(self._toggle_recording)
             self.record_status = QtWidgets.QLabel("记录：关闭")
             self.record_status.setWordWrap(True)
-            self.record_path_label = QtWidgets.QLabel("文件：--")
+            self.record_path_label = QtWidgets.QLabel(f"保存目录：{CAPTURE_DIR}")
+            self.record_path_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
             self.record_path_label.setWordWrap(True)
             self.export_json_button = QtWidgets.QPushButton("JSONL → JSON")
             self.export_json_button.clicked.connect(self._export_json)
@@ -907,7 +1055,7 @@ if QtWidgets is not None:
             self.reset_stats_button = QtWidgets.QPushButton("清零诊断计数")
             self.reset_stats_button.clicked.connect(self.model.reset_statistics)
 
-            http_group = QtWidgets.QGroupBox("HTTP JSON 推送（200点 / 200 ms）")
+            http_group = QtWidgets.QGroupBox("HTTP JSON 推送（每包200点，时长随采样率变化）")
             http_group.setStyleSheet("QGroupBox { margin-top: 24px; }")
             http_layout = QtWidgets.QGridLayout(http_group)
             self.http_ip_edit = QtWidgets.QLineEdit(self.http_settings.server_ip)
@@ -1116,7 +1264,7 @@ if QtWidgets is not None:
                 self._start_http_push()
 
         def _start_http_push(self) -> None:
-            if self.self_test_active or self.self_test_pending or self.bias_pending or self.gain_pending:
+            if self.self_test_active or self.self_test_pending or self.bias_pending or self.gain_pending or self.acquisition_pending or self.signal_active:
                 return
             try:
                 settings = HttpPushSettings(
@@ -1127,6 +1275,10 @@ if QtWidgets is not None:
                     self.http_channel7_combo.currentData(),
                     self.http_channel8_combo.currentData(),
                 ).normalized()
+                if settings.channel_mode == HTTP_CHANNEL_MODE_SIX:
+                    mask=active_mask(self.model.config)
+                    if any(not mask & (1<<(ch-1)) for ch in settings.channel_map[6:]):
+                        raise ValueError("HTTP复制源通道已停用")
                 settings.save(self.http_settings_path)
                 sender = HttpJsonSender(settings)
                 sender.start()
@@ -1171,17 +1323,17 @@ if QtWidgets is not None:
                 if "vref_v" in record and "pga_gain" in record:
                     payload["vref_v"] = record["vref_v"]
                     payload["pga_gain"] = record["pga_gain"]
-                for key in ("bias", "bias_mask", "bias_verified"):
+                for key in ("bias", "bias_mask", "bias_verified", "active_channel_mask"):
                     if key in record:
                         payload[key] = record[key]
                 self.http_sender.submit(map_http_channels(payload, self.http_settings))
 
         def _update_http_controls(self) -> None:
             active = self.http_sender is not None
-            blocked = self.self_test_active or self.self_test_pending or self.bias_pending or self.gain_pending or self.tx_pending
+            blocked = self.self_test_active or self.self_test_pending or self.bias_pending or self.gain_pending or self.acquisition_pending or self.signal_active or self.tx_pending
             special = self.http_channel_mode_combo.currentData() == HTTP_CHANNEL_MODE_SIX
             source7, source8 = self.http_channel7_combo.currentData(), self.http_channel8_combo.currentData()
-            mapping_valid = not special or source7 != source8
+            mapping_valid = not special or (source7 != source8 and all(active_mask(self.model.config)&(1<<(ch-1)) for ch in (source7,source8)))
             self.http_button.setEnabled(active or (not blocked and mapping_valid))
             self.http_preset_combo.setEnabled(not active)
             self.http_ip_edit.setEnabled(not active)
@@ -1229,8 +1381,8 @@ if QtWidgets is not None:
             else:
                 self.http_detail.setText("最近响应：--")
 
-            if self.self_test_active or self.self_test_pending:
-                message, color = "HTTP：内部短接暂停，保持开启", "#d9a441"
+            if self.self_test_active or self.self_test_pending or self.signal_active:
+                message, color = "HTTP：诊断模式暂停，保持开启", "#d9a441"
             elif not self.connected or not self.has_valid_eeg:
                 message, color = "HTTP：已开启，等待NORMAL EEG设备", "#d9a441"
             elif snapshot.last_error:
@@ -1279,6 +1431,9 @@ if QtWidgets is not None:
 
         def _update_quality_detail(self) -> None:
             row = max(0, self.quality_table.currentRow())
+            if not active_mask(self.model.config) & (1<<row):
+                self.quality_detail.setText(f"CH{row+1}：已停用，不参与质量评级")
+                return
             raw_snapshot = self._last_quality_snapshot
             display_snapshot = self._last_display_quality_snapshot
             if raw_snapshot is None or not raw_snapshot.ready or row >= len(raw_snapshot.channels):
@@ -1307,6 +1462,8 @@ if QtWidgets is not None:
                 ReferenceMode.CAR: "CAR",
                 ReferenceMode.MEDIAN: "中位数参考",
             }[self.display_reference.mode]
+            if self.display_filter.mode == FilterMode.RAW_FULL:
+                reference_name = "原始参考（完全原始旁路）"
             self.quality_detail.setText(
                 f"CH{row + 1}｜DC {raw.dc_mv:.2f} mV，峰值 "
                 f"{raw.peak_fs_percent:.2f}%FS，削顶 {raw.clipped_samples}；"
@@ -1354,14 +1511,7 @@ if QtWidgets is not None:
                 self.receiver = SerialReceiver(session, self.events)
             else:
                 self.receiver = TcpReceiver(self.host, self.port, self.events)
-                self.discovery = DiscoveryServer(
-                    self.network_panel.pairing,
-                    lambda: getattr(self.receiver, "bound_port", None) or self.port,
-                    self.events,
-                    port=self.discovery_port,
-                )
-                self.discovery.event_epoch = self.active_receiver_epoch
-                self.discovery.start()
+                self.network_panel.begin_wifi_wait(self.active_receiver_epoch)
             self.receiver.event_epoch = self.active_receiver_epoch
             self.receiver.start()
             self.listen_button.setText("停止串口 EEG" if self.data_transport == "serial" else "停止监听")
@@ -1369,8 +1519,29 @@ if QtWidgets is not None:
             self.port_edit.setEnabled(False)
             self._set_state("listening", f"正在启动 {self.host}:{self.port}")
 
+        def _ensure_wifi_discovery(self) -> None:
+            receiver = self.receiver
+            if (self.data_transport != "wifi" or receiver is None or not receiver.is_alive()
+                    or not getattr(receiver, "bound_port", None) or not self.network_panel.pairing_ready):
+                return
+            if self.discovery is not None:
+                if self.discovery.is_alive():
+                    return
+                self.discovery.stop()
+                self.discovery.join(timeout=1)
+            self.discovery = DiscoveryServer(self.network_panel.pairing,
+                lambda: receiver.bound_port, self.events, port=self.discovery_port)
+            self.discovery.event_epoch = self.active_receiver_epoch
+            self.discovery.start()
+
         def _stop_receiver(self) -> None:
             self.active_receiver_epoch = None
+            self._discard_impedance_request()
+            self.live_contact.reset()
+            self._refresh_live_contact()
+            self.network_panel.cancel_wifi_wait()
+            self.acquisition_panel.stop()
+            self.signal_active = False
             self._stop_gain_client()
             self._stop_bias_client()
             if self.tx_client is not None:
@@ -1432,12 +1603,12 @@ if QtWidgets is not None:
         def _set_tx_provisional_from_config(self) -> None:
             self.tx_actual_frames = None
             frames = int(self.model.config.get("tx_group_frames", 1))
-            self.tx_control_status.setText(f"数据配置：{frames}帧 / {20*frames} ms（需查询确认）")
+            self.tx_control_status.setText(f"数据配置：{frames}帧 / {round(20000*frames/self.model.sampling_rate)} ms（需查询确认）")
             self._update_tx_control()
 
         def _update_tx_control(self) -> None:
             enabled = (self.connected and self.has_valid_eeg and self.peer_ip is not None
-                and not self.tx_pending and not self.bias_pending and not self.gain_pending and not self.self_test_pending
+                and not self.tx_pending and not self.bias_pending and not self.gain_pending and not self.acquisition_pending and not self.signal_active and not self.self_test_pending
                 and not self.impedance_active and not self.restore_failed
                 and self.writer is None and self.http_sender is None)
             self.tx_control_button.setEnabled(enabled)
@@ -1445,7 +1616,7 @@ if QtWidgets is not None:
                 self.tx_control_button.setText("发送分组：重新查询")
             else:
                 target = 3-self.tx_actual_frames
-                self.tx_control_button.setText(f"切换为 {target}帧 / {20*target} ms")
+                self.tx_control_button.setText(f"切换为 {target}帧 / {round(20000*target/self.model.sampling_rate)} ms")
 
         def _toggle_tx_control(self) -> None:
             if not self.tx_control_button.isEnabled():
@@ -1473,8 +1644,8 @@ if QtWidgets is not None:
                 result = result.result
             if isinstance(result, TxResultData) and result.status == TxStatus.OK and result.verified and result.actual_frames in (1, 2):
                 self.tx_actual_frames = result.actual_frames
-                self.model.config.update(tx_group_frames=result.actual_frames, tx_group_period_ms=20*result.actual_frames)
-                self.tx_control_status.setText(f"设备确认：{result.actual_frames}帧 / {20*result.actual_frames} ms")
+                self.model.config.update(tx_group_frames=result.actual_frames, tx_group_period_ms=round(20000*result.actual_frames/self.model.sampling_rate))
+                self.tx_control_status.setText(f"设备确认：{result.actual_frames}帧 / {round(20000*result.actual_frames/self.model.sampling_rate)} ms")
             else:
                 self.tx_actual_frames = None
                 self.tx_control_status.setText(event.get("message", "发送分组未确认，请重新查询"))
@@ -1489,12 +1660,26 @@ if QtWidgets is not None:
             self._refresh_plots()
 
         def _update_filter_status(self) -> None:
-            if self.self_test_active:
+            raw_full = self.display_filter.mode == FilterMode.RAW_FULL
+            self.reference_combo.setEnabled(not raw_full)
+            self.reference_combo.setToolTip(
+                "完全原始模式旁路显示重参考；切回其他模式恢复所选参考" if raw_full else ""
+            )
+            for channel, plot in enumerate(self.plots):
+                description = "raw, DC retained" if raw_full else "DC removed"
+                plot.setTitle(f"CH{channel + 1} (µV, {description})", size="11pt")
+            if self.signal_active:
+                text = "内部测试：未滤波；正式记录/HTTP暂停"
+                color = "#d58a00"
+            elif self.self_test_active:
                 text = "内部短接：未滤波；正式记录/HTTP暂停"
                 color = "#d58a00"
             elif self.filter_error:
                 text = self.filter_error
                 color = "#ff6b6b"
+            elif raw_full:
+                text = "完全原始：保留直流，不滤波/重参考；记录/HTTP：原始EEG"
+                color = "#888888"
             elif self.display_filter.mode == FilterMode.RAW:
                 text = "波形仅去直流；FFT/记录/HTTP：原始EEG"
                 color = "#888888"
@@ -1504,7 +1689,7 @@ if QtWidgets is not None:
                     "记录/HTTP：原始EEG"
                 )
                 color = "#4aa3df"
-            if not self.self_test_active and self.display_reference.mode != ReferenceMode.RAW:
+            if not self.self_test_active and not self.signal_active and not raw_full and self.display_reference.mode != ReferenceMode.RAW:
                 name = "CAR" if self.display_reference.mode == ReferenceMode.CAR else "中位数参考"
                 text = f"{text}；显示参考={name}（原始输出不变）"
             self.filter_status.setText(text)
@@ -1523,6 +1708,7 @@ if QtWidgets is not None:
                 curve.setData([], [])
             self.spectrum_curve.setData([], [])
             self.fft_peak.setText("主峰：--")
+            self._apply_fft_y_range()
             self.latest_values.setText("  ".join(f"CH{index + 1} --" for index in range(CHANNELS)))
 
         def _change_filter_mode(self) -> None:
@@ -1530,7 +1716,7 @@ if QtWidgets is not None:
                 mode = FilterMode(self.filter_combo.currentData())
             except (TypeError, ValueError):
                 mode = FilterMode.RAW
-            if mode != FilterMode.RAW and not SCIPY_AVAILABLE:
+            if mode not in (FilterMode.RAW, FilterMode.RAW_FULL) and not SCIPY_AVAILABLE:
                 self.filter_error = "SciPy不可用，显示滤波已回退原始模式"
                 mode = FilterMode.RAW
                 self._set_filter_combo_mode(mode)
@@ -1605,6 +1791,8 @@ if QtWidgets is not None:
 
         def _filter_display_values(self, batch: EegBatch, record: dict) -> np.ndarray:
             raw_values = np.asarray(record["data"], dtype=np.float64)
+            if self.display_filter.mode == FilterMode.RAW_FULL:
+                return raw_values.copy()
             if batch.config_id != CONFIG_NORMAL:
                 if self.display_filter.active:
                     self.display_filter.reset("config")
@@ -1682,6 +1870,10 @@ if QtWidgets is not None:
             self._update_gain_controls()
             return group
 
+        def _build_acquisition_group(self):
+            self.acquisition_panel = AcquisitionPanel(self)
+            return self.acquisition_panel
+
         def _update_gain_controls(self):
             if not hasattr(self, "gain_apply_button"):
                 return
@@ -1692,7 +1884,7 @@ if QtWidgets is not None:
                 self.gain_actual_label.setText("设备实际：未知（未收到匹配的数据配置）")
                 self.gain_status.setText("等待新数据配置超时，请重新查询或连接。")
             safe = (self.connected and self.peer_ip is not None and self.gain_supported
-                and not self.gain_pending and not self.bias_pending and not self.tx_pending
+                and not self.gain_pending and not self.acquisition_pending and not self.signal_active and not self.bias_pending and not self.tx_pending
                 and not self.self_test_active and not self.self_test_pending
                 and not self.impedance_active and not self.restore_failed)
             self.gain_query_button.setEnabled(safe)
@@ -1789,8 +1981,30 @@ if QtWidgets is not None:
             self._update_tx_control()
 
         def _apply_stream_config(self, config):
-            scale = (float(config.get("vref_v", 4.5)), float(config.get("pga_gain", 12.0)))
+            rate = int(config.get("sample_rate_hz",config.get("sampling_rate",1000)))
+            mask = active_mask(config)
+            config_id = int(config.get("config_id",1))
+            actual_context = (rate,mask,float(config.get("pga_gain",12)),config_id)
+            normal_context = (config.get("normal_sample_rate_hz",rate), config.get("normal_channel_mask",mask))
+            if self._acq_context is not None and self._acq_context != actual_context:
+                self.model.clear_display_history()
+                self.display_filter.reset("acquisition-change")
+                self.quality_analyzer.reset("acquisition-change")
+                self.display_quality_analyzer.reset("acquisition-change")
+                self._last_quality_snapshot = self._last_display_quality_snapshot = None
+                self.http_aggregator.reset()
+            if self._normal_acq_context is not None and self._normal_acq_context != normal_context:
+                if self.writer is not None: self._toggle_recording()
+                if self.http_sender is not None: self._stop_http_push()
+            self._acq_context, self._normal_acq_context = actual_context, normal_context
+            self.signal_active = config_id == 3
+            self.display_reference.active_channel_mask = mask
+            self.acquisition_panel.update_config(config)
+            scale = (float(config.get("vref_v",4.5)),float(config.get("normal_pga_gain",config.get("pga_gain",12))))
+            if config_id != 1 and "normal_pga_gain" not in config and self._scale_context is not None:
+                scale = self._scale_context
             if self._scale_context is not None and scale != self._scale_context:
+                self._impedance_history.clear()
                 self.http_aggregator.reset()
                 self.display_filter.reset("gain-change")
                 self.quality_analyzer.reset("gain-change")
@@ -1809,13 +2023,14 @@ if QtWidgets is not None:
                     self.gain_notice = "设备量程变化，记录/HTTP已停止，请重新开始。"
                     self.gain_status.setText(self.gain_notice)
             self._scale_context = scale
-            for key in ("gain_control", "gain_verified"):
+            for key in ("gain_control", "gain_verified", "impedance_quality_version", "impedance_evidence_version", "active_channel_mask", "acquisition_control", "internal_signal_control"):
                 self.model.config.pop(key, None)
             self.model.set_config(config)
             self.gain_supported = config.get("gain_control") is True
-            verified = config.get("gain_verified") is True and scale[1] in GAINS
-            self.gain_actual = int(scale[1]) if verified else None
-            self.gain_actual_label.setText(f"设备实际：{int(scale[1])} 倍（数据配置已验证）" if verified else "设备实际：未知（未验证）")
+            actual_gain = float(config.get("pga_gain",12))
+            verified = config.get("gain_verified") is True and actual_gain in GAINS
+            self.gain_actual = int(actual_gain) if verified else None
+            self.gain_actual_label.setText(f"设备实际：{int(actual_gain)} 倍（数据配置已验证）" if verified else "设备实际：未知（未验证）")
             if not self.gain_supported:
                 self.gain_status.setText("当前固件不支持增益控制，请升级到2.3.0；EEG仍可正常接收。")
             elif self.gain_wait_config and self._gain_config_matches(*self.gain_wait_config):
@@ -1825,6 +2040,8 @@ if QtWidgets is not None:
             elif not self.gain_pending and not self.gain_notice and verified:
                 self.gain_status.setText("修改前停止记录和 HTTP；应用后自动恢复采集。板子重启恢复12倍。")
             self._update_gain_controls()
+            self._update_bias_controls()
+            self._update_filter_status()
 
         def _ensure_bias_client(self) -> BiasControlClient:
             if not self.peer_ip:
@@ -1861,7 +2078,7 @@ if QtWidgets is not None:
             return ", ".join(names) if names else "无"
 
         def _set_bias_checkbox_mask(self, mask: int) -> None:
-            self.bias_draft_mask = int(mask) & 0xFF
+            self.bias_draft_mask = int(mask) & active_mask(self.model.config)
             for channel, checkbox in enumerate(self.bias_checkboxes):
                 checkbox.blockSignals(True)
                 checkbox.setChecked(bool(self.bias_draft_mask & (1 << channel)))
@@ -1892,7 +2109,7 @@ if QtWidgets is not None:
                 self.bias_status.setText("尚无阻抗检测结果，无法生成BIAS推荐")
                 self.bias_status.setStyleSheet("color:#d9a441")
                 return
-            mask = recommend_bias_mask(self.last_impedance_result, self.calibration)
+            mask = recommend_bias_mask(self.last_impedance_result, self.calibration) & active_mask(self.model.config)
             if mask == 0:
                 self.bias_status.setText("阻抗结果中没有可推荐的有效通道，未改变草稿")
                 self.bias_status.setStyleSheet("color:#ff6b6b")
@@ -1904,7 +2121,7 @@ if QtWidgets is not None:
             self.bias_status.setStyleSheet("color:#d9a441")
 
         def _query_bias_mask(self) -> None:
-            if not self.connected or not self.peer_ip or self.bias_pending or self.gain_pending:
+            if not self.connected or not self.peer_ip or self.bias_pending or self.gain_pending or self.acquisition_pending or self.signal_active:
                 return
             try:
                 request_id = self._ensure_bias_client().start_query()
@@ -2048,13 +2265,14 @@ if QtWidgets is not None:
             if not hasattr(self, "bias_query_button"):
                 return
             safe = (
-                self.connected and self.peer_ip is not None and not self.bias_pending and not self.gain_pending
+                self.connected and self.peer_ip is not None and not self.bias_pending and not self.gain_pending and not self.acquisition_pending and not self.signal_active
                 and not self.impedance_active and not self.self_test_active
                 and not self.self_test_pending and not self.restore_failed
                 and not self.tx_pending
             )
             set_unlocked = (
                 safe and self.has_valid_eeg and self.bias_actual_mask is not None
+                and not (self.bias_draft_mask & ~active_mask(self.model.config))
                 and ((self.bias_enabled_checkbox.isChecked() and self.bias_draft_mask != 0)
                      or (not self.bias_enabled_checkbox.isChecked() and self.bias_power_supported is True))
                 and self.writer is None and self.http_sender is None
@@ -2066,8 +2284,9 @@ if QtWidgets is not None:
             self.bias_recommend_button.setEnabled(
                 not self.bias_pending and self.last_impedance_result is not None
             )
-            for checkbox in self.bias_checkboxes:
-                checkbox.setEnabled(not self.bias_pending and self.bias_enabled_checkbox.isChecked())
+            for channel, checkbox in enumerate(self.bias_checkboxes):
+                checkbox.setEnabled(not self.bias_pending and self.bias_enabled_checkbox.isChecked()
+                                    and bool(active_mask(self.model.config) & (1 << channel)))
 
         def _refresh_quality_metrics(self) -> None:
             snapshot = self.quality_analyzer.snapshot()
@@ -2081,7 +2300,7 @@ if QtWidgets is not None:
             }
             base_style = "font-weight:bold; padding:7px; border-radius:3px;"
             if snapshot.bypassed:
-                self.quality_overall.setText("原始采集：内部短接暂停")
+                self.quality_overall.setText("原始采集：诊断模式暂停")
                 self.quality_overall.setStyleSheet(
                     f"{base_style} color:#d9a441;"
                 )
@@ -2103,7 +2322,7 @@ if QtWidgets is not None:
                 )
 
             if display_snapshot.bypassed:
-                self.display_quality_overall.setText("当前显示工频：内部短接暂停")
+                self.display_quality_overall.setText("当前显示工频：诊断模式暂停")
                 self.display_quality_overall.setStyleSheet(
                     f"{base_style} color:#d9a441;"
                 )
@@ -2129,9 +2348,17 @@ if QtWidgets is not None:
                 )
 
             if not snapshot.ready:
+                if snapshot.bypassed:
+                    for channel in range(8):
+                        for column in range(7):
+                            self._set_quality_table_item(channel,column,f"CH{channel+1}" if column==0 else "诊断暂停" if column==1 else "--")
                 self._update_quality_detail()
                 return
             for channel, metrics in enumerate(snapshot.channels):
+                if not active_mask(self.model.config) & (1 << channel):
+                    for column in range(7):
+                        self._set_quality_table_item(channel,column,f"CH{channel+1}" if column==0 else "已停用" if column==1 else "--")
+                    continue
                 color = colors[metrics.grade]
                 display_metrics = (
                     display_snapshot.channels[channel]
@@ -2175,14 +2402,21 @@ if QtWidgets is not None:
                         continue
                     event = event[2]
                 kind = event[0]
+                if (kind in {"discovery", "discovery_error", "discovery_rejected"}
+                        and event[1].get("discovery_source") is not None
+                        and event[1]["discovery_source"] is not self.discovery):
+                    continue
                 if kind in {"network_done", "usb_status", "usb_error", "usb_sync"}:
                     self.network_panel.handle(kind, event[1])
                     continue
                 if kind == "usb_log":
                     self.network_panel.handle(kind, event[1])
                     continue  # Diagnostic log never enters EEG/export.
-                if kind == "discovery_error":
-                    self.network_panel.operation_status.setText("配对发现不可用：" + event[1]["error"] + "；可经 USB 下发实际地址")
+                if kind == "config_control":
+                    self.acquisition_panel.handle(event[1])
+                    continue
+                if kind in {"discovery_error", "discovery_rejected"}:
+                    self.network_panel.handle_wifi_event(kind, event[1])
                     continue
                 if kind == "discovery":
                     self.network_panel.handle(kind, event[1])
@@ -2191,9 +2425,14 @@ if QtWidgets is not None:
                     state = event[1]["state"]
                     if state == "stopped" and self.receiver is not None and self.receiver.is_alive():
                         continue
+                    if state == "stopped" and self.data_transport == "wifi" and self.network_panel.wifi_start_error:
+                        continue  # Preserve the concrete TCP bind failure, not a generic stopped state.
                     self._set_state(state if state in {"listening", "connected", "error", "stopped"} else "error", event[1]["message"])
                     if "port" in event[1]:
                         self.port_edit.setValue(int(event[1]["port"]))
+                    if state == "listening":
+                        self._ensure_wifi_discovery()
+                    self.network_panel.handle_wifi_event(kind, event[1])
                 elif kind == "peer":
                     self.connected = bool(event[1]["connected"])
                     self.http_aggregator.reset()
@@ -2219,6 +2458,14 @@ if QtWidgets is not None:
                         self.bias_actual_label.setText("设备实际：未知")
                         self.bias_actual_label.setStyleSheet("")
                         self.bias_status.setText("连接已断开；固件实际BIAS掩码未知")
+                        self._discard_impedance_request()
+                        self.live_contact.reset()
+                        self._refresh_live_contact()
+                        self._impedance_history.clear()
+                        self._impedance_render_key = None
+                        self.last_impedance_result = None
+                        self.model.config.pop("impedance_quality_version", None)
+                        self.model.config.pop("impedance_evidence_version", None)
                         self.peer_ip = None
                         self.peer_port = None
                         self.has_valid_eeg = False
@@ -2231,6 +2478,7 @@ if QtWidgets is not None:
                     self._update_record_controls()
                     if self.connected:
                         self._query_bias_mask()
+                    self.network_panel.handle_wifi_event(kind, event[1])
                 elif kind == "config":
                     for key in ("bias", "bias_mask", "bias_verified", "bias_power_control"):
                         self.model.config.pop(key, None)
@@ -2241,6 +2489,9 @@ if QtWidgets is not None:
                 elif kind == "batch":
                     self._apply_stream_config(event[1])
                     raw_batch = event[2]
+                    if not self.impedance_active:
+                        self.live_contact.ingest(raw_batch, self.model.config)
+                    self.signal_panel.ingest(raw_batch,event[1])
                     batch = apply_marker_override(raw_batch, self.force_markers_enabled)
                     record = batch_to_record(batch, self.model.config)
                     self.quality_analyzer.ingest_batch(
@@ -2248,12 +2499,14 @@ if QtWidgets is not None:
                         int(event[1].get("sampling_rate", event[1].get("sample_rate_hz", 1000))),
                         float(event[1].get("vref_v", 4.5)),
                         float(event[1].get("pga_gain", 12.0)),
+                        active_mask(event[1]),
                     )
                     display_values = self._filter_display_values(batch, record)
                     self.display_quality_analyzer.ingest_batch(
                         raw_batch,
                         int(event[1].get("sampling_rate", event[1].get("sample_rate_hz", 1000))),
                         display_values,
+                        active_mask(event[1]),
                     )
                     record = self.model.ingest(
                         batch,
@@ -2266,6 +2519,7 @@ if QtWidgets is not None:
                         float(event[1].get("pga_gain", 12.0)),
                     )
                     self.has_valid_eeg = True
+                    self.network_panel.handle_wifi_event("batch", {})
                     self._set_self_test_active(batch.config_id == CONFIG_INTERNAL_SHORT)
                     if self.self_test_pending_target == batch.config_id:
                         self.self_test_pending = False
@@ -2277,7 +2531,10 @@ if QtWidgets is not None:
                         self.writer.submit(record)
                     self._submit_http_batch(batch, record)
                     if not self.impedance_active:
-                        if self.self_test_active:
+                        if self.signal_active:
+                            self._set_state("self_test", "内部测试信号接收正常；config_id=3，非EEG")
+                            self.big_status.setText("INTERNAL TEST / NOT EEG")
+                        elif self.self_test_active:
                             self._set_state("self_test", f"内部短接数据接收正常；{'USB' if self.data_transport == 'serial' else 'TCP'} config_id=2")
                         else:
                             self._set_state("eeg", f"EEG数据接收正常；{'USB' if self.data_transport == 'serial' else 'TCP'} config_id=1")
@@ -2301,9 +2558,11 @@ if QtWidgets is not None:
             if time.monotonic() - self._last_self_test_refresh >= 0.5:
                 self._last_self_test_refresh = time.monotonic()
                 self._refresh_self_test_metrics()
+                self.signal_panel.refresh_metrics()
             if time.monotonic() - self._last_quality_refresh >= 0.5:
                 self._last_quality_refresh = time.monotonic()
                 self._refresh_quality_metrics()
+                self._refresh_live_contact()
 
         def _refresh_plots(self) -> None:
             seconds = float(self.window_combo.currentData())
@@ -2312,13 +2571,27 @@ if QtWidgets is not None:
                 self._refresh_spectrum(values)
                 return
             relative_times = times - times[-1]
-            display_values = _display_dc_removed(values, self.model.sampling_rate)
+            raw_full = self.display_filter.mode == FilterMode.RAW_FULL
+            display_values = values if raw_full else _display_dc_removed(values, self.model.sampling_rate)
             for channel, curve in enumerate(self.curves):
+                if not active_mask(self.model.config) & (1<<channel):
+                    curve.setData([],[])
+                    self.plots[channel].setTitle(f"CH{channel+1} 已停用",size="10pt")
+                    for line in self.marker_lines[channel]: self.plots[channel].removeItem(line)
+                    self.marker_lines[channel]=[]
+                    continue
+                if "已停用" in self.plots[channel].getPlotItem().titleLabel.text:
+                    self.plots[channel].setTitle(f"CH{channel+1} (µV)",size="10pt")
                 channel_values = display_values[:, channel]
                 curve.setData(relative_times, channel_values)
                 self.plots[channel].setXRange(-seconds, 0.0, padding=0.0)
-                low, high = np.percentile(channel_values, [2.0, 98.0])
-                center = float(np.median(channel_values))
+                if raw_full:
+                    # Keep all raw extrema visible, including asymmetric clipping.
+                    low, high = float(np.min(channel_values)), float(np.max(channel_values))
+                    center = (low + high) / 2.0
+                else:
+                    low, high = np.percentile(channel_values, [2.0, 98.0])
+                    center = float(np.median(channel_values))
                 half_range = max(DISPLAY_MIN_HALF_RANGE_UV, float(high - low) * 0.65)
                 self.plots[channel].setYRange(center - half_range, center + half_range, padding=0.0)
                 for line in self.marker_lines[channel]:
@@ -2346,27 +2619,47 @@ if QtWidgets is not None:
 
         def _refresh_spectrum(self, values: np.ndarray | None = None) -> None:
             maximum = min(float(self.fft_range_combo.currentData()), self.model.sampling_rate / 2.0)
-            self.spectrum.setTitle(f"0–{maximum:g} Hz FFT", size="12pt")
+            raw_full = self.display_filter.mode == FilterMode.RAW_FULL
+            suffix = " (DC retained)" if raw_full else ""
+            self.spectrum.setTitle(f"0–{maximum:g} Hz FFT{suffix}", size="12pt")
             self.spectrum.setXRange(0.0, maximum, padding=0.0)
             if values is None:
                 _, values = self.model.plot_data(float(self.window_combo.currentData()))
             self.fft_peak.setText("主峰：--")
             if len(values) < 8:
                 self.spectrum_curve.setData([], [])
+                self._apply_fft_y_range()
                 return
             selected = self.fft_channel.currentIndex()
-            centered = values[:, selected] - np.mean(values[:, selected])
+            if not active_mask(self.model.config) & (1<<selected):
+                self.spectrum_curve.setData([], [])
+                self.fft_peak.setText(f"CH{selected+1} 已停用")
+                self._apply_fft_y_range()
+                return
+            signal = values[:, selected]
+            centered = signal if raw_full else signal - np.mean(signal)
             window = np.hanning(len(centered))
             frequencies = np.fft.rfftfreq(len(centered), d=1.0 / self.model.sampling_rate)
             magnitude = np.abs(np.fft.rfft(centered * window)) * 2.0 / max(1.0, window.sum())
+            if raw_full:
+                # DC and (for even N) Nyquist do not have a negative-frequency partner.
+                magnitude[0] *= 0.5
+                if len(centered) % 2 == 0:
+                    magnitude[-1] *= 0.5
             keep = frequencies <= maximum
             self.spectrum_curve.setData(frequencies[keep], magnitude[keep])
+            self._apply_fft_y_range(magnitude[keep])
             non_dc = np.flatnonzero((frequencies > 0.5) & keep)
             if len(non_dc):
                 peak = non_dc[int(np.argmax(magnitude[non_dc]))]
                 self.fft_peak.setText(f"主峰：{frequencies[peak]:.2f} Hz / {magnitude[peak]:.2f} µV")
+                if raw_full:
+                    self.fft_peak.setText(
+                        f"交流{self.fft_peak.text()}；DC：{np.mean(signal):+.2f} µV"
+                    )
 
         def _refresh_diagnostics(self) -> None:
+            self.acquisition_panel.refresh()
             now = time.monotonic()
             elapsed = now - self._last_status_time
             if elapsed >= 0.5:
@@ -2380,7 +2673,7 @@ if QtWidgets is not None:
                 age = f"{(now - self.model.last_batch_monotonic) * 1000.0:.0f} ms"
             receiver_errors = self.receiver.parser_errors if self.receiver is not None else 0
             receiver_drops = self.receiver.dropped_events if self.receiver is not None else 0
-            if self.self_test_active:
+            if self.self_test_active or self.signal_active:
                 marker_status = "禁用（自检）"
             elif self.force_markers_enabled and self.model.last_config_id == CONFIG_NORMAL:
                 marker_status = "1（强制）"
@@ -2388,7 +2681,7 @@ if QtWidgets is not None:
                 marker_status = str(self.model.last_marker_code or "--")
             tx_group_frames = int(self.model.config.get("tx_group_frames", 1))
             tx_group_period_ms = int(
-                self.model.config.get("tx_group_period_ms", 20 * tx_group_frames)
+                self.model.config.get("tx_group_period_ms", round(20000 * tx_group_frames/self.model.sampling_rate))
             )
             values = {
                 "sps": f"{self._sps:.0f}",
@@ -2404,7 +2697,9 @@ if QtWidgets is not None:
             for key, value in values.items():
                 self.metric_labels[key].setText(value)
             if self.writer is not None:
-                if self.self_test_active or self.self_test_pending:
+                if isinstance(self.writer.error, str):
+                    self._toggle_recording()
+                elif self.self_test_active or self.self_test_pending or self.signal_active:
                     self.record_status.setText(
                         f"记录：会话保持，自检批次暂停写入；已写 {self.writer.written}，丢弃 {self.writer.dropped}"
                     )
@@ -2422,12 +2717,20 @@ if QtWidgets is not None:
                 and not self.impedance_active and not self.restore_failed
                 and not self.self_test_active and not self.self_test_pending
                 and not self.tx_pending
-                and not self.bias_pending and not self.gain_pending
+                and not self.bias_pending and not self.gain_pending and not self.acquisition_pending and not self.signal_active
             )
             self.impedance_button.setEnabled(enabled)
+            self.impedance_enhanced.setEnabled(enabled and self.model.config.get("impedance_quality_version") == 2)
 
         def _set_impedance_active(self, active: bool) -> None:
+            if self.impedance_active != active and isinstance(self.receiver, TcpReceiver) and self.impedance_client is not None and self.impedance_client.version == 3:
+                budget = self.impedance_client.timeout_s if active else self.receiver.idle_timeout_s
+                self.receiver.allow_diagnostic_pause(budget)
+            was_active = self.impedance_active
             self.impedance_active = active
+            if active != was_active:
+                self.live_contact.reset("diagnostic" if active else "waiting")
+                self._refresh_live_contact()
             if self.impedance_active:
                 self.http_aggregator.reset()
             for label in self.pause_labels:
@@ -2468,14 +2771,16 @@ if QtWidgets is not None:
                 and not self.impedance_active
                 and not self.self_test_pending
                 and not self.restore_failed
-                and not self.bias_pending and not self.gain_pending
+                and not self.bias_pending and not self.gain_pending and not self.acquisition_pending and not self.signal_active
                 and not self.tx_pending
             )
             self.self_test_button.setEnabled(enabled)
 
         def _update_record_controls(self) -> None:
-            blocked = self.self_test_active or self.self_test_pending or self.bias_pending or self.gain_pending or self.tx_pending
+            blocked = self.self_test_active or self.self_test_pending or self.bias_pending or self.gain_pending or self.acquisition_pending or self.signal_active or self.tx_pending
             self.record_button.setEnabled(self.writer is not None or not blocked)
+            self.record_subject.setEnabled(self.writer is None)
+            self.record_project.setEnabled(self.writer is None)
             self.export_json_button.setEnabled(not blocked)
             self.export_csv_button.setEnabled(not blocked)
             if self.writer is not None and blocked:
@@ -2565,6 +2870,10 @@ if QtWidgets is not None:
                 SelfTestGrade.FAIL: "#b23a48",
             }
             for channel, metrics in enumerate(snapshot.channels):
+                if not active_mask(self.model.config) & (1 << channel):
+                    for column in range(7):
+                        self._set_quality_table_item(channel,column,f"CH{channel+1}" if column==0 else "已停用" if column==1 else "--")
+                    continue
                 color = colors[metrics.grade]
                 self._set_self_test_table_item(channel, 1, f"{metrics.rms_uv:.3f}")
                 self._set_self_test_table_item(channel, 2, f"{metrics.peak_to_peak_uv:.3f}")
@@ -2579,20 +2888,40 @@ if QtWidgets is not None:
         def _start_impedance(self) -> None:
             if not self.peer_ip or not self.impedance_button.isEnabled():
                 return
+            if self.writer is not None or self.http_sender is not None:
+                self.impedance_status.setText("请先停止记录和HTTP推送，再检测阻抗")
+                return
+            version = 2 if self.model.config.get("impedance_quality_version") == 2 else 1
+            if self.model.config.get("impedance_evidence_version") == 3:
+                version = 3
+            profile = int(version >= 2 and self.impedance_enhanced.isChecked())
             self.impedance_client = ImpedanceClient(
-                self.peer_ip, self.impedance_port, timeout_s=5.0, retries=1, events=self.events,
-                exchange=self._control_exchange(),
+                self.peer_ip, self.impedance_port, timeout_s=(90.0 if profile else 65.0) if version == 3 else (12.0 if profile else 8.0), retries=1, events=self.events,
+                exchange=self._control_exchange(), version=version, profile=profile,
             )
             try:
                 request_id = self.impedance_client.start(0xFF)
+                self.impedance_request_id = request_id
             except (OSError, ValueError, RuntimeError) as error:
                 self._set_state("error", str(error))
                 return
             self._set_impedance_active(True)
-            self.impedance_status.setText(f"请求 0x{request_id:08X}：检测中，EEG约暂停2秒，请勿触发P300刺激")
+            self.impedance_status.setText(f"请求 0x{request_id:08X}：检测中，EEG暂停，完成后自动恢复；请保持电极静止")
+            if version == 3:
+                self.impedance_status.setText(f"请求 0x{request_id:08X}：先快扫；异常通道自动逐路复测，可能需数十秒。EEG暂停，请保持电极静止。")
             self._set_state("impedance", "阻抗检测中，EEG暂停")
 
+        def _discard_impedance_request(self) -> None:
+            self.impedance_request_id = None
+            if self.impedance_active and self.impedance_client is not None:
+                self.impedance_client.stop()
+                self._set_impedance_active(False)
+
         def _handle_impedance_event(self, event: dict) -> None:
+            if self.impedance_request_id is None or event.get("request_id") != self.impedance_request_id:
+                return
+            if event["state"] != "started":
+                self.impedance_request_id = None
             state = event["state"]
             if state == "started":
                 return
@@ -2612,43 +2941,59 @@ if QtWidgets is not None:
             self.last_impedance_result = result
             self._set_impedance_active(False)
             self.impedance_save_result.setEnabled(True)
+            fingerprint = (self.peer_ip, self.model.config.get("device_id", self.model.config.get("device")),
+                self.model.config.get("pga_gain"), self.bias_actual_mask, result.version, result.profile,
+                json.dumps(self.calibration.to_dict(), sort_keys=True))
+            render_key = (fingerprint, result.request_id)
+            fresh = render_key != self._impedance_render_key
+            now = time.monotonic()
+            passed = 0
             for channel in range(CHANNELS):
+                assessment = assess_impedance(result, self.calibration, channel)
                 nominal = result.nominal_ohm[channel]
                 excitation = result.excitation_nv_peak[channel]
-                calibration = self.calibration.channels[channel]
-                if not result.channel_tested(channel):
-                    state, display, color = "未测试", "--", "#555b66"
-                elif result.channel_open(channel):
-                    state, display, color = "开路", "--", "#b23a48"
-                elif result.status != ImpedanceStatus.OK:
-                    state, display, color = "失败", "--", "#b23a48"
-                elif nominal is None:
-                    state, display, color = "无效", "--", "#b23a48"
-                else:
-                    estimate = self.calibration.estimate(channel, nominal)
-                    corrected = estimate.display_ohm
-                    if estimate.model_status == ImpedanceModelStatus.OUT_OF_RANGE:
-                        state, display, color = "超量程", "--", "#b23a48"
-                    elif estimate.model_status == ImpedanceModelStatus.INVALID_RAW or corrected is None:
-                        state, display, color = "无效", "--", "#b23a48"
-                    elif corrected < 10_000.0:
-                        display = f"{'' if calibration.calibrated else '≈'}{corrected / 1000.0:.1f}"
-                        state, color = "良好", "#287a4d"
-                    elif corrected <= 50_000.0:
-                        display = f"{'' if calibration.calibrated else '≈'}{corrected / 1000.0:.1f}"
-                        state, color = "可用", "#9a7b16"
+                display = "--" if assessment.value_ohm is None else f"≈{assessment.value_ohm/1000:.1f}"
+                self._set_table_item(channel, 1, assessment.state, assessment.color)
+                self._set_table_item(channel, 2, display, assessment.color)
+                self._set_table_item(channel, 3, "--" if nominal is None else f"{nominal/1000:.1f}")
+                self._set_table_item(channel, 4, "--" if excitation is None else f"{excitation/1000:.1f}")
+                self._set_table_item(channel, 5, "外部参数" if self.calibration.channels[channel].calibrated else "标称估算")
+                self._set_table_item(channel, 6, assessment.quality, assessment.color)
+                stability = result.stability[channel]
+                self._set_table_item(channel, 7, "--" if stability is None else f"{stability:.1%}")
+                tooltip = assessment.reason
+                if result.version == 3 and result.channel_tested(channel):
+                    votes = f"{result.dc_votes(channel)}/5" if result.flags & ImpedanceFlags.DC_VALID else "未完成"
+                    tooltip += f"；DC {votes}；逐路复测：{'是' if result.recheck_mask & (1<<channel) else '否'}"
+                    if result.witness_mask[channel]:
+                        tooltip += f"；其他路有可测响应 0x{result.witness_mask[channel]:02X}（最大 {result.witness_peak_nv[channel]} nV）"
+                if assessment.lower_ohm is not None and assessment.upper_ohm is not None:
+                    tooltip += f"；等级保护范围 {assessment.lower_ohm/1000:.1f}–{assessment.upper_ohm/1000:.1f} kΩ"
+                if result.uncertainty[channel] is not None:
+                    tooltip += f"；拟合误差/响应 {result.uncertainty[channel]:.1%}；残差 {result.noise_nv[channel]} nV"
+                for column in (1, 2, 6, 7):
+                    self.impedance_table.item(channel, column).setToolTip(tooltip)
+                if fresh:
+                    trend = "--"
+                    previous = self._impedance_history.get(channel)
+                    if assessment.reliable:
+                        passed += 1
+                        if previous and previous[0] == fingerprint and now-previous[2] <= 120 and previous[1] > 0:
+                            trend = f"{(assessment.value_ohm/previous[1]-1)*100:+.0f}%"
+                        self._impedance_history[channel] = (fingerprint, assessment.value_ohm, now)
                     else:
-                        display = f"{'' if calibration.calibrated else '≈'}{corrected / 1000.0:.1f}"
-                        state, color = "偏高", "#b5651d"
-                self._set_table_item(channel, 1, state, color)
-                self._set_table_item(channel, 2, display, color)
-                self._set_table_item(channel, 3, "--" if nominal is None else f"{nominal / 1000.0:.1f}")
-                self._set_table_item(channel, 4, "--" if excitation is None else f"{excitation / 1000.0:.1f}")
-                self._set_table_item(channel, 5, "已校准" if calibration.calibrated else "估算")
-            flag_names = [flag.name for flag in ImpedanceFlags if flag and result.flags & flag]
+                        self._impedance_history.pop(channel, None)
+                    self._set_table_item(channel, 8, trend)
+                elif assessment.reliable:
+                    passed += 1
+            self._impedance_render_key = render_key
+            quality_text = f"质量通过 {passed}/{result.tested_mask.bit_count()}；激励 {result.frequency_hz:.3f} Hz，工频 {result.mains_hz:.3f} Hz" if result.version >= 2 else "旧版估算：缺少逐路质量，请升级2.4.0固件"
+            if result.version == 3:
+                quality_text += f"；逐路复测 {result.recheck_mask.bit_count()} 路，BIAS 0x{result.diagnostic_bias_mask:02X}"
+                if result.group_uncertain:
+                    quality_text += "；公共回路无法确认，请检查REF/BIAS与线束"
             self.impedance_status.setText(
-                f"请求 0x{result.request_id:08X}：{result.status.name}，耗时 {result.duration_ms} ms，"
-                f"样本 {result.sample_count}，flags={','.join(flag_names) or '0'}"
+                f"{result.status.name}，{result.duration_ms} ms；{quality_text}。≈为估算，增强检查不代替绝对标定。"
             )
             if result.status == ImpedanceStatus.RESTORE_FAILED:
                 self.restore_failed = True
@@ -2730,36 +3075,40 @@ if QtWidgets is not None:
             self.calibration_status.setText(str(self.calibration_path))
 
         def _toggle_recording(self) -> None:
-            if self.writer is not None:
-                self.writer.close()
-                self.record_status.setText(
-                    f"记录：已停止，批次 {self.writer.written}，丢弃 {self.writer.dropped}"
-                )
+            writer = self.writer
+            if writer is not None:
                 self.writer = None
+                writer.close()
+                detail = f"批次 {writer.written}，丢弃 {writer.dropped}"
+                if isinstance(writer.error, str):
+                    self.record_status.setText(f"记录写入失败：{writer.error}，{detail}")
+                else:
+                    self.record_status.setText(f"记录：已停止，{detail}")
                 self.record_button.setText("开始 JSONL 记录")
                 self._update_record_controls()
                 return
-            if self.self_test_active or self.self_test_pending or self.bias_pending or self.gain_pending:
+            if not self.record_button.isEnabled():
                 return
-            path, _ = QtWidgets.QFileDialog.getSaveFileName(
-                self, "保存JSONL", "capture.jsonl", "JSON Lines (*.jsonl)"
-            )
-            if path:
-                self.current_record_path = Path(path)
-                self.writer = JsonlWriter(self.current_record_path)
-                self.writer.start()
-                self.record_button.setText("停止记录")
-                self.record_path_label.setText(f"文件：{self.current_record_path}")
-                self._update_record_controls()
+            try:
+                writer = start_recording(self.record_subject.text(), self.record_project.text())
+            except (ValueError, OSError) as error:
+                self.record_status.setText(f"无法开始记录：{error}")
+                return
+            self.writer = writer
+            self.current_record_path = writer.path
+            self.record_button.setText("停止记录")
+            self.record_path_label.setText(f"文件：{writer.path}")
+            self.record_status.setText("记录：已开始，等待 EEG 数据")
+            self._update_record_controls()
 
         def _choose_jsonl_source(self) -> str:
             if self.current_record_path is not None and self.writer is None and self.current_record_path.exists():
                 return str(self.current_record_path)
-            source, _ = QtWidgets.QFileDialog.getOpenFileName(self, "选择JSONL", "", "JSON Lines (*.jsonl)")
+            source, _ = QtWidgets.QFileDialog.getOpenFileName(self, "选择JSONL", str(CAPTURE_DIR), "JSON Lines (*.jsonl)")
             return source
 
         def _export_json(self) -> None:
-            if self.self_test_active or self.self_test_pending:
+            if self.self_test_active or self.self_test_pending or self.signal_active:
                 return
             source = self._choose_jsonl_source()
             if not source:
@@ -2771,7 +3120,7 @@ if QtWidgets is not None:
                 self._run_export(export_jsonl_to_json, source, target, "批次")
 
         def _export_csv(self) -> None:
-            if self.self_test_active or self.self_test_pending:
+            if self.self_test_active or self.self_test_pending or self.signal_active:
                 return
             source = self._choose_jsonl_source()
             if not source:
@@ -2792,7 +3141,7 @@ if QtWidgets is not None:
         def smoke_validate(self) -> None:
             assert len(self.plots) == CHANNELS
             assert len(set(CHANNEL_COLORS)) == CHANNELS
-            assert self.tabs.count() == 6
+            assert self.tabs.count() == 7
             assert self.http_ip_edit.text() == self.http_settings.server_ip
             assert self.http_port_edit.value() == self.http_settings.port
             assert self.http_endpoint_edit.text() == self.http_settings.endpoint
@@ -2837,7 +3186,7 @@ if QtWidgets is not None:
                 status=ImpedanceStatus.OK,
                 tested_mask=0xFF,
                 open_mask=0x04,
-                flags=ImpedanceFlags.DC_VALID | ImpedanceFlags.AC_VALID,
+                flags=ImpedanceFlags.DC_VALID | ImpedanceFlags.AC_VALID | ImpedanceFlags.BACKGROUND_SUBTRACTED,
                 duration_ms=1800,
                 sample_count=1024,
                 nominal_ohm=(9000, 12000, None, 30000, 47000, 1_000_000, 7500, 22000),

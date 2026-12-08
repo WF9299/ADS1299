@@ -1,7 +1,9 @@
 #pragma once
 
 /* Copy to app_config.h for acquisition/algorithm settings before building. */
-/* Wi-Fi and PC endpoint are configured through USB and saved in device NVS. */
+/* Optional factory network: define P300_FACTORY_WIFI_SSID and
+ * P300_FACTORY_WIFI_PASSWORD only in the Git-ignored app_config.h.
+ * USB-provisioned Wi-Fi takes priority. A freshly cleared device stays in USB mode. */
 
 /* ADS1299 acquisition */
 #define P300_SAMPLE_RATE_HZ                     1000U
@@ -9,15 +11,15 @@
 #define P300_ADS1299_INTERNAL_TEST              0
 #define P300_EEG_ACQ_RING_SIZE                  4096U
 #define P300_EEG_ACQ_STATS_INTERVAL_MS          5000U
-#define P300_LOG_ACQ_STATS                      1
+/* Diagnostic only: UART logging in the acquisition task can stall sampling. */
+#define P300_LOG_ACQ_STATS                      0
 #define P300_EEG_ACQ_TASK_PRIORITY               12U
 #define P300_IMPEDANCE_DC_SETTLE_MS             250U
-#define P300_IMPEDANCE_BACKGROUND_SAMPLES       256U
-#define P300_IMPEDANCE_SETTLE_SAMPLES           256U
-#define P300_IMPEDANCE_MEASURE_SAMPLES          1024U
+/* The quality-v2 profile fixes background/settle/measurement at 640/320/1280.
+ * Legacy sample-count overrides are no longer used by the impedance analyzer. */
 #define P300_IMPEDANCE_FRAME_TIMEOUT_MS         10U
 
-/* Default ports; no fixed SSID, password or PC address. */
+/* Default ports; the PC address is discovered or set through USB. */
 #define P300_TCP_PORT                           1234U
 #define P300_MARKER_PORT                        1235U
 #define P300_SNTP_SERVER                        "pool.ntp.org"
@@ -34,7 +36,7 @@
 #error "P300_TCP_COALESCE_FRAMES must be 1 or 2"
 #endif
 #define P300_TCP_COALESCE_MAX_WAIT_MS           25U
-#define P300_STREAM_TASK_STACK_SIZE             6144U
+#define P300_STREAM_TASK_STACK_SIZE             8192U
 #define P300_STREAM_TASK_PRIORITY               8U
 #define P300_MARKER_TASK_STACK_SIZE             5120U
 #define P300_MARKER_TASK_PRIORITY               9U

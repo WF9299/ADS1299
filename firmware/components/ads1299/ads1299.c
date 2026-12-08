@@ -24,6 +24,7 @@ static const char *TAG = "ads1299";
 /* TI recommends MUX=input-short (001) whenever a channel is powered down. */
 #define ADS1299_CHSET_POWERDOWN_GAIN12_SHORT 0xD1
 #define ADS1299_ID_READ_ATTEMPTS 3
+#define ADS1299_POWERUP_WAIT_MS 500U
 /* Ignore revision bits [7:5]; fixed bits [4:0] identify the 8-channel ADS1299. */
 #define ADS1299_ID_DEVICE_MASK 0x1FU
 #define ADS1299_ID_8_CHANNEL 0x1EU
@@ -37,6 +38,8 @@ static const char *TAG = "ads1299";
 
 static ads1299_config_t s_config;
 static spi_device_handle_t s_spi;
+/* This bus is dedicated to ADS1299; retain owned resources across boot retries. */
+static bool s_spi_bus_owned;
 static bool s_initialized;
 static bool s_rdatac;
 
@@ -53,6 +56,28 @@ static const char *ads1299_spi_host_name(void)
 static bool gpio_is_valid(gpio_num_t gpio)
 {
     return gpio >= 0;
+}
+
+/* Round up: even a 2-ms reset pulse must survive a 100-Hz RTOS tick. */
+static void ads1299_startup_delay_ms(uint32_t milliseconds)
+{
+    const TickType_t ticks = (TickType_t)(
+        ((uint64_t)milliseconds * configTICK_RATE_HZ + 999U) / 1000U);
+    vTaskDelay(ticks ? ticks : 1U);
+}
+
+static esp_err_t ads1299_prepare_output(gpio_num_t gpio, uint32_t level)
+{
+    if (!gpio_is_valid(gpio)) return ESP_OK;
+    ESP_RETURN_ON_ERROR(gpio_set_level(gpio, level), TAG, "preload ADS control pin");
+    const gpio_config_t output = {
+        .pin_bit_mask = BIT64(gpio),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    return gpio_config(&output);
 }
 
 static esp_err_t ads1299_spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len)
@@ -208,6 +233,7 @@ ads1299_config_t ads1299_default_config(const board_config_t *board)
         .board = board ? *board : board_default_config(),
         .spi_clock_hz = 1 * 1000 * 1000,
         .enabled_channel_mask = P300_ADS_CHANNEL_MASK,
+        .sample_rate_hz = P300_SAMPLE_RATE_HZ,
     };
     return config;
 }
@@ -299,6 +325,25 @@ esp_err_t ads1299_set_gain_verified(uint8_t gain)
     return ESP_OK;
 }
 
+uint8_t ads1299_rate_config1(uint16_t rate)
+{
+    switch (rate) {
+    case 250: return 0xD6;
+    case 500: return 0xD5;
+    case 1000: return 0xD4;
+    default: return 0;
+    }
+}
+
+esp_err_t ads1299_set_acquisition_config(uint16_t rate, uint8_t mask)
+{
+    if (!ads1299_rate_config1(rate) || !mask || (mask & (uint8_t)~P300_ADS_CHANNEL_MASK))
+        return ESP_ERR_INVALID_ARG;
+    s_config.sample_rate_hz = rate;
+    s_config.enabled_channel_mask = mask;
+    return ESP_OK;
+}
+
 static esp_err_t ads1299_apply_verified_reference_config_impl(bool enable_all_channels,
                                                               uint8_t bias_pos, uint8_t gain)
 {
@@ -308,6 +353,8 @@ static esp_err_t ads1299_apply_verified_reference_config_impl(bool enable_all_ch
 
     uint8_t gain_bits;
     ESP_RETURN_ON_ERROR(ads1299_gain_bits(gain, &gain_bits), TAG, "invalid gain");
+    const uint8_t config1 = ads1299_rate_config1(s_config.sample_rate_hz);
+    if (!config1) return ESP_ERR_INVALID_ARG;
     const uint8_t mask = enable_all_channels ? 0xFF : s_config.enabled_channel_mask;
     if ((bias_pos & (uint8_t)~mask) != 0U) {
         return ESP_ERR_INVALID_ARG;
@@ -315,7 +362,7 @@ static esp_err_t ads1299_apply_verified_reference_config_impl(bool enable_all_ch
     /* Only enabled, electrode-connected P inputs may enter the BIAS loop.
      * Including floating inputs injects their mains pickup back into BIASOUT. */
 
-    ESP_RETURN_ON_ERROR(ads1299_write_reg(ADS1299_REG_CONFIG1, 0xD4), TAG, "write CONFIG1");
+    ESP_RETURN_ON_ERROR(ads1299_write_reg(ADS1299_REG_CONFIG1, config1), TAG, "write CONFIG1");
     /* Normal electrode acquisition: keep the internal calibration square wave
      * and unused lead-off comparators disabled. Leaving CONFIG2 at 0xD5 makes
      * the 1.953125-Hz calibration generator toggle even with MUX=normal. */
@@ -346,7 +393,7 @@ static esp_err_t ads1299_apply_verified_reference_config_impl(bool enable_all_ch
              bias_pos);
 
     ESP_LOGI(TAG, "ADS1299 SPI register readback test begin");
-    ESP_RETURN_ON_ERROR(ads1299_check_reg(ADS1299_REG_CONFIG1, 0xD4), TAG, "check CONFIG1");
+    ESP_RETURN_ON_ERROR(ads1299_check_reg(ADS1299_REG_CONFIG1, config1), TAG, "check CONFIG1");
     ESP_RETURN_ON_ERROR(ads1299_check_reg(ADS1299_REG_CONFIG2, 0xC0), TAG, "check CONFIG2");
     ESP_RETURN_ON_ERROR(ads1299_check_reg_masked(ADS1299_REG_CONFIG3, config3, 0xFE), TAG, "check CONFIG3");
     for (uint8_t ch = 0; ch < 8; ++ch) {
@@ -412,20 +459,22 @@ esp_err_t ads1299_set_bias_sensp_verified(uint8_t bias_mask)
     return ESP_OK;
 }
 
-esp_err_t ads1299_apply_internal_test_config(void)
+esp_err_t ads1299_apply_internal_test_options(uint8_t frequency, uint8_t amplitude)
 {
+    if (frequency > 3 || frequency == 2 || amplitude > 1) return ESP_ERR_INVALID_ARG;
+    const uint8_t config2 = 0xD0U | (amplitude << 2) | frequency;
     if (!s_initialized) {
         return ESP_ERR_INVALID_STATE;
     }
 
     /*
      * 1 kSPS, internal 4.5-V reference, gain 12, internal square-wave test
-     * source on every channel. CONFIG2=0xD5 selects 2x amplitude and
-     * fCLK/2^20 (1.953125 Hz at the nominal 2.048-MHz master clock).
+     * source on every channel. CONFIG2 selects the requested amplitude and
+     * frequency from the nominal 2.048-MHz master clock.
      * Electrode, SRB and BIAS pins do not participate in this test.
      */
     ESP_RETURN_ON_ERROR(ads1299_write_reg(ADS1299_REG_CONFIG1, 0xD4), TAG, "write test CONFIG1");
-    ESP_RETURN_ON_ERROR(ads1299_write_reg(ADS1299_REG_CONFIG2, 0xD5), TAG, "write test CONFIG2");
+    ESP_RETURN_ON_ERROR(ads1299_write_reg(ADS1299_REG_CONFIG2, config2), TAG, "write test CONFIG2");
     ESP_RETURN_ON_ERROR(ads1299_write_reg(ADS1299_REG_CONFIG3, 0xE0), TAG, "write test CONFIG3");
     vTaskDelay(pdMS_TO_TICKS(ADS1299_INTERNAL_REF_STARTUP_MS));
 
@@ -443,11 +492,11 @@ esp_err_t ads1299_apply_internal_test_config(void)
     ESP_RETURN_ON_ERROR(ads1299_write_reg(ADS1299_REG_CONFIG4, 0x00), TAG, "write test CONFIG4");
 
     ESP_LOGI(TAG,
-             "ADS1299 INTERNAL TEST configured: 8ch gain=12 mux=test amplitude=2x "
-             "frequency=1.953125Hz sample_rate=1000Hz");
+             "ADS1299 INTERNAL TEST configured: 8ch gain=12 mux=test amplitude_code=%u "
+             "frequency_code=%u sample_rate=1000Hz", amplitude, frequency);
     ESP_LOGI(TAG, "ADS1299 internal-test register readback begin");
     ESP_RETURN_ON_ERROR(ads1299_check_reg(ADS1299_REG_CONFIG1, 0xD4), TAG, "check test CONFIG1");
-    ESP_RETURN_ON_ERROR(ads1299_check_reg(ADS1299_REG_CONFIG2, 0xD5), TAG, "check test CONFIG2");
+    ESP_RETURN_ON_ERROR(ads1299_check_reg(ADS1299_REG_CONFIG2, config2), TAG, "check test CONFIG2");
     ESP_RETURN_ON_ERROR(ads1299_check_reg_masked(ADS1299_REG_CONFIG3, 0xE0, 0xFE),
                         TAG, "check test CONFIG3");
     for (uint8_t ch = 0; ch < 8; ++ch) {
@@ -464,6 +513,9 @@ esp_err_t ads1299_apply_internal_test_config(void)
     ESP_LOGI(TAG, "ADS1299 internal-test register readback passed");
     return ESP_OK;
 }
+
+esp_err_t ads1299_apply_internal_test_config(void)
+{ return ads1299_apply_internal_test_options(1, 1); }
 
 esp_err_t ads1299_apply_internal_short_config(void)
 {
@@ -581,6 +633,14 @@ esp_err_t ads1299_configure_leadoff_ac(uint8_t channel_mask)
     return ads1299_configure_leadoff(channel_mask, ADS1299_LOFF_AC_24NA_31HZ, false);
 }
 
+esp_err_t ads1299_configure_leadoff_ac_current(uint8_t channel_mask, uint8_t current_na)
+{
+    if (current_na != 6U && current_na != 24U) return ESP_ERR_INVALID_ARG;
+    return ads1299_configure_leadoff(channel_mask,
+                                    current_na == 24U ? ADS1299_LOFF_AC_24NA_31HZ : 0x02U,
+                                    false);
+}
+
 esp_err_t ads1299_read_leadoff_status(uint8_t channel_mask,
                                      ads1299_leadoff_result_t *result)
 {
@@ -595,7 +655,9 @@ esp_err_t ads1299_read_leadoff_status(uint8_t channel_mask,
         return ESP_ERR_INVALID_ARG;
     }
 
-    ESP_RETURN_ON_ERROR(ads1299_stop_continuous(), TAG, "stop before lead-off status");
+    /* Keep conversions/comparators running while reading several DC votes. */
+    ESP_RETURN_ON_ERROR(ads1299_send_cmd(ADS1299_CMD_SDATAC), TAG, "SDATAC before lead-off status");
+    s_rdatac = false;
     uint8_t statp = 0;
     uint8_t statn = 0;
     ESP_RETURN_ON_ERROR(ads1299_read_reg(ADS1299_REG_LOFF_STATP, &statp),
@@ -720,6 +782,17 @@ esp_err_t ads1299_init(const ads1299_config_t *config)
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* Runtime rate/mask changes do not change the retained SPI transport. */
+    if (s_spi_bus_owned &&
+        (s_config.spi_clock_hz != config->spi_clock_hz ||
+         s_config.board.ads_cs != config->board.ads_cs ||
+         s_config.board.ads_sclk != config->board.ads_sclk ||
+         s_config.board.ads_mosi != config->board.ads_mosi ||
+         s_config.board.ads_miso != config->board.ads_miso)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_initialized = false;
+    s_rdatac = false;
     s_config = *config;
     const uint32_t cs_hold_cycles = (uint32_t)(
         ((uint64_t)s_config.spi_clock_hz * ADS1299_CS_HOLD_US + 999999U) / 1000000U);
@@ -739,41 +812,16 @@ esp_err_t ads1299_init(const ads1299_config_t *config)
              s_config.board.ads_start,
              s_config.board.ads_pwdn);
 
-    if (gpio_is_valid(s_config.board.ads_reset)) {
-        gpio_config_t reset_cfg = {
-            .pin_bit_mask = BIT64(s_config.board.ads_reset),
-            .mode = GPIO_MODE_OUTPUT,
-            .pull_up_en = GPIO_PULLUP_DISABLE,
-            .pull_down_en = GPIO_PULLDOWN_DISABLE,
-            .intr_type = GPIO_INTR_DISABLE,
-        };
-        ESP_RETURN_ON_ERROR(gpio_config(&reset_cfg), TAG, "configure RESET");
-        gpio_set_level(s_config.board.ads_reset, 1);
+    if (s_spi == NULL) {
+        ESP_RETURN_ON_ERROR(ads1299_prepare_output(s_config.board.ads_cs, 1), TAG, "prepare CS");
     }
-
-    if (gpio_is_valid(s_config.board.ads_start)) {
-        gpio_config_t start_cfg = {
-            .pin_bit_mask = BIT64(s_config.board.ads_start),
-            .mode = GPIO_MODE_OUTPUT,
-            .pull_up_en = GPIO_PULLUP_DISABLE,
-            .pull_down_en = GPIO_PULLDOWN_DISABLE,
-            .intr_type = GPIO_INTR_DISABLE,
-        };
-        ESP_RETURN_ON_ERROR(gpio_config(&start_cfg), TAG, "configure START");
-        gpio_set_level(s_config.board.ads_start, 0);
-    }
-
-    if (gpio_is_valid(s_config.board.ads_pwdn)) {
-        gpio_config_t pwdn_cfg = {
-            .pin_bit_mask = BIT64(s_config.board.ads_pwdn),
-            .mode = GPIO_MODE_OUTPUT,
-            .pull_up_en = GPIO_PULLUP_DISABLE,
-            .pull_down_en = GPIO_PULLDOWN_DISABLE,
-            .intr_type = GPIO_INTR_DISABLE,
-        };
-        ESP_RETURN_ON_ERROR(gpio_config(&pwdn_cfg), TAG, "configure PWDN");
-        gpio_set_level(s_config.board.ads_pwdn, 1);
-    }
+    ESP_RETURN_ON_ERROR(ads1299_prepare_output(s_config.board.ads_start, 0), TAG, "prepare START");
+    ESP_RETURN_ON_ERROR(ads1299_prepare_output(s_config.board.ads_reset, 1), TAG, "prepare RESET");
+    ESP_RETURN_ON_ERROR(ads1299_prepare_output(s_config.board.ads_pwdn, 1), TAG, "prepare PWDN");
+    /* TI Fig.67 / 11.1: allow oscillator/POR/VCAP to settle BEFORE RESET.
+     * The reference-buffer delay during register configuration is separate. */
+    ESP_LOGI(TAG, "ADS1299 power-up settle: %u ms, PWDN=1 RESET=1 START=0", ADS1299_POWERUP_WAIT_MS);
+    ads1299_startup_delay_ms(ADS1299_POWERUP_WAIT_MS);
 
     if (gpio_is_valid(s_config.board.ads_drdy)) {
         gpio_config_t drdy_cfg = {
@@ -794,9 +842,12 @@ esp_err_t ads1299_init(const ads1299_config_t *config)
         .quadhd_io_num = -1,
         .max_transfer_sz = 64,
     };
-    esp_err_t err = spi_bus_initialize(ADS1299_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+    esp_err_t err = ESP_OK;
+    if (!s_spi_bus_owned) {
+        err = spi_bus_initialize(ADS1299_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO);
+        /* An already-owned-by-someone-else bus is not our initialized bus. */
         ESP_RETURN_ON_ERROR(err, TAG, "initialize SPI bus");
+        s_spi_bus_owned = true;
     }
     ESP_LOGI(TAG, "ADS1299 SPI bus initialized: mosi=%d miso=%d sclk=%d dma=auto max_transfer=%d",
              s_config.board.ads_mosi,
@@ -811,7 +862,9 @@ esp_err_t ads1299_init(const ads1299_config_t *config)
         .cs_ena_posttrans = (uint8_t)cs_hold_cycles,
         .queue_size = 1,
     };
-    ESP_RETURN_ON_ERROR(spi_bus_add_device(ADS1299_SPI_HOST, &dev_cfg, &s_spi), TAG, "add SPI device");
+    if (s_spi == NULL) {
+        ESP_RETURN_ON_ERROR(spi_bus_add_device(ADS1299_SPI_HOST, &dev_cfg, &s_spi), TAG, "add SPI device");
+    }
     ESP_LOGI(TAG, "ADS1299 SPI device added: cs=%d mode=%d clock=%" PRIu32 "Hz queue=%d cs_hold=%u bit-cycles",
              s_config.board.ads_cs,
              dev_cfg.mode,
@@ -819,19 +872,16 @@ esp_err_t ads1299_init(const ads1299_config_t *config)
              dev_cfg.queue_size,
              (unsigned)dev_cfg.cs_ena_posttrans);
 
-    s_initialized = true;
-    s_rdatac = false;
-
     if (gpio_is_valid(s_config.board.ads_reset)) {
         ESP_LOGI(TAG, "ADS1299 hardware reset pulse on GPIO%d", s_config.board.ads_reset);
-        gpio_set_level(s_config.board.ads_reset, 0);
-        vTaskDelay(pdMS_TO_TICKS(2));
-        gpio_set_level(s_config.board.ads_reset, 1);
-        vTaskDelay(pdMS_TO_TICKS(20));
+        ESP_RETURN_ON_ERROR(gpio_set_level(s_config.board.ads_reset, 0), TAG, "assert RESET");
+        ads1299_startup_delay_ms(2U);
+        ESP_RETURN_ON_ERROR(gpio_set_level(s_config.board.ads_reset, 1), TAG, "release RESET");
+        ads1299_startup_delay_ms(20U);
     } else {
         ESP_LOGI(TAG, "ADS1299 software RESET command");
         ESP_RETURN_ON_ERROR(ads1299_send_cmd(ADS1299_CMD_RESET), TAG, "RESET command failed");
-        vTaskDelay(pdMS_TO_TICKS(20));
+        ads1299_startup_delay_ms(20U);
     }
 
     if (gpio_is_valid(s_config.board.ads_drdy)) {
@@ -842,6 +892,8 @@ esp_err_t ads1299_init(const ads1299_config_t *config)
 
     ESP_RETURN_ON_ERROR(ads1299_send_cmd(ADS1299_CMD_SDATAC), TAG, "SDATAC failed");
 
+    /* Register IO is now usable; every unsuccessful ID path clears this. */
+    s_initialized = true;
     uint8_t ids[ADS1299_ID_READ_ATTEMPTS] = {0};
     for (uint8_t i = 0; i < ADS1299_ID_READ_ATTEMPTS; ++i) {
         err = ads1299_read_id(&ids[i]);

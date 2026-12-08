@@ -103,3 +103,5 @@ python -m unittest discover -s ssvep_realtime_test/tests -v
 `outputs/ssvep_realtime/` 中的会话数据和前述离线诊断图均为本机生成文件，不随仓库分发。个人设置 `ssvep_realtime_test_settings.json` 与 `ssvep_realtime_calibration.json` 同样不提交；新克隆需重新选择屏幕、通道及尺寸校准。
 
 方法：[MathWorks canoncorr](https://www.mathworks.com/help/stats/canoncorr.html)、[filtfilt](https://www.mathworks.com/help/signal/ref/filtfilt.html)、[resample](https://www.mathworks.com/help/signal/ref/resample.html)、[Chen等FBCCA原论文](https://pubmed.ncbi.nlm.nih.gov/26035476/)。实际人体识别、5cm尺验和光电时序需实测确认。
+
+Monitor 2.5.0 的250/500/1000 SPS板端通道启停会通过HTTP传入 `active_channel_mask`。停用通道明确排除于CCA/FBCCA；采样率或有效通道变化时重新积累分析窗口。特殊复制模式使用映射后的有效掩码，保留源掩码供追溯。

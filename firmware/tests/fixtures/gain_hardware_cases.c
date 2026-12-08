@@ -76,15 +76,65 @@ int main(void) {
     uint8_t bits;
     assert(ads1299_gain_bits(3,&bits)==ESP_ERR_INVALID_ARG);
     assert(eeg_acq_set_normal_gain(0)==EEG_ACQ_GAIN_SWITCH_INVALID_REQUEST);
-    for(unsigned g=0;g<7;++g) for(int failure=0;failure<5;++failure) {
-        initialize(gains[g],0x3f);
-        measure_phase=0; fail_measure_phase=failure; fail_dc=(failure==4);
-        eeg_acq_impedance_result_t measured;
-        assert(eeg_acq_measure_impedance(0x3f,&measured)==ESP_OK);
-        assert(measured.status==(failure==0 ? EEG_ACQ_IMPEDANCE_STATUS_OK :
-            (failure==4 ? EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED : EEG_ACQ_IMPEDANCE_STATUS_SAMPLE_TIMEOUT)));
-        check_normal(gains[g],0x3f);
+    for(unsigned g=0;g<7;++g) for(unsigned b=0;b<2;++b) for(unsigned profile=0;profile<2;++profile) {
+        const int phases=profile ? 6 : 4;
+        for(int failure=0;failure<=phases+1;++failure) {
+            initialize(gains[g],masks[b]);
+            measure_phase=0; fail_measure_phase=failure; fail_dc=(failure==phases+1);
+            eeg_acq_impedance_result_t measured;
+            assert(eeg_acq_measure_impedance_profile(0x3f,profile,&measured)==ESP_OK);
+            assert(measured.status==(failure==0 ? EEG_ACQ_IMPEDANCE_STATUS_OK :
+                (fail_dc ? EEG_ACQ_IMPEDANCE_STATUS_CONFIG_FAILED : EEG_ACQ_IMPEDANCE_STATUS_SAMPLE_TIMEOUT)));
+            check_normal(gains[g],masks[b]);
+            assert(!s_paused && !s_pause_requested);
+        }
     }
-    puts("PASS: seven gains, preserved fields, 24 channel IO failures, rollback, BIAS and short restore");
+    for(int low_case=0;low_case<5;++low_case) {
+        initialize(2,0x3f);measure_phase=fail_measure_phase=fail_dc=0;low_response_case=low_case;
+        eeg_acq_impedance_result_t measured;
+        assert(eeg_acq_measure_impedance_profile(0x3f,1,&measured)==ESP_OK);
+        assert(measured.enhanced[0]==(low_case==1 ? 2 : low_case==2 ? 3 : 1));
+        assert(measured.valid_mask==(low_case==2 ? 0 : 0x3f));
+        assert((measured.reasons[0]&256)==(low_case==2 ? 256 : 0));
+        check_normal(2,0x3f);
+    }
+    initialize(2,0x3f);fake_open_mask=0xff;low_response_case=0;
+    eeg_acq_impedance_result_t measured;
+    assert(eeg_acq_measure_impedance_profile(0x3f,0,&measured)==ESP_OK);
+    assert(measured.status==0 && measured.valid_mask==0 && measured.open_mask==0x3f);
+    assert(measured.reasons[0]&1);check_normal(2,0x3f);
+    /* v3: only the suspect channel is driven in the second pass; retain its
+     * valid AC even when DC disagrees. Observe all enabled channels. */
+    initialize(4,0x3f);measure_phase=drive_writes=0;fake_open_mask=4;low_response_case=0;
+    assert(eeg_acq_measure_impedance_version(0x3f,0,3,&measured)==ESP_OK);
+    assert(measured.status==0 && measured.valid_mask==0x3f && measured.open_mask==4);
+    assert(measured.fitted_mask==0x3f && measured.quick_valid_mask==0x3b && measured.recheck_mask==4);
+    assert(measured.dc_samples[4]==4 && measured.reasons[2]==1 && measured.nominal_ohm[2]==10000);
+    assert(!measured.group_uncertain && !measured.common_mask && drive_writes==2);
+    assert(drive_history[0]==0x3b && drive_history[1]==4);check_normal(4,0x3f);
+    /* A single-finger-like common response is present in bystanders. */
+    synthetic_witnesses=0xff; drive_writes=0;
+    assert(eeg_acq_measure_impedance_version(0xff,0,3,&measured)==ESP_OK);
+    assert(measured.common_mask==4 && measured.witness_mask[2]==0xfb && measured.witness_peak_nv[2]>0);
+    synthetic_witnesses=0;drive_writes=0;fake_open_mask=0xff;
+    assert(eeg_acq_measure_impedance_version(0xff,0,3,&measured)==ESP_OK);
+    assert(measured.group_uncertain && measured.quick_valid_mask==0 && measured.recheck_mask==255);
+    assert(drive_writes==8 && measured.valid_mask==255 && measured.open_mask==255);
+    for (unsigned ch=0;ch<8;++ch) assert(drive_history[ch]==(1<<ch));
+    /* Failure during recheck, not just during fast scan: no valid values leak out. */
+    initialize(6,0);fake_open_mask=4;drive_writes=measure_phase=0;fail_measure_phase=7;
+    assert(eeg_acq_measure_impedance_version(255,0,3,&measured)==ESP_OK);
+    assert(measured.status==EEG_ACQ_IMPEDANCE_STATUS_SAMPLE_TIMEOUT && !measured.valid_mask);
+    assert(measured.nominal_ohm[0]==UINT32_MAX && !(measured.flags&2));check_normal(6,0);
+    fail_measure_phase=measure_phase=drive_writes=0;
+    assert(eeg_acq_measure_impedance_version(255,0,3,&measured)==ESP_OK);
+    assert(measured.group_uncertain && measured.diagnostic_bias_mask==0);check_normal(6,0);
+    fail_restore=1;
+    assert(eeg_acq_measure_impedance_version(255,0,3,&measured)==ESP_OK);
+    assert(measured.status==6 && measured.valid_mask==0 && measured.nominal_ohm[2]==UINT32_MAX);
+    initialize(2,0x3f);fake_open_mask=0;fail_restore=1;
+    assert(eeg_acq_measure_impedance_profile(0x3f,0,&measured)==ESP_OK);
+    assert(measured.status==6 && measured.valid_mask==0 && measured.nominal_ohm[0]==UINT32_MAX);
+    puts("PASS: gain/BIAS restoration, capture failures, open inputs, enhanced states and failed restore");
     return 0;
 }

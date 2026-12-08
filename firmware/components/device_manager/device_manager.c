@@ -80,7 +80,13 @@ static cJSON *status(void)
     cJSON_AddStringToObject(out,"mode",p300_stream_wifi_mode()?"wifi":"serial");
     cJSON_AddBoolToObject(out,"ads_running",eeg_acq_is_running());
     const bool bias_verified=eeg_acq_normal_bias_is_verified();
+    cJSON_AddBoolToObject(out,"acquisition_control",true);
+    cJSON_AddBoolToObject(out,"internal_signal_control",true);
+    cJSON_AddNumberToObject(out,"sample_rate_hz",eeg_acq_get_sample_rate());
+    cJSON_AddNumberToObject(out,"active_channel_mask",eeg_acq_get_active_mask());
     cJSON_AddBoolToObject(out,"bias_power_control",true);
+    cJSON_AddNumberToObject(out,"impedance_quality_version",2);
+    cJSON_AddNumberToObject(out,"impedance_evidence_version",3);
     cJSON_AddNumberToObject(out,"config_id",eeg_acq_get_config_id());
     cJSON_AddBoolToObject(out,"bias_verified",bias_verified);
     cJSON_AddNumberToObject(out,"bias_mask",bias_verified?eeg_acq_get_normal_bias_mask():0);
@@ -88,6 +94,7 @@ static cJSON *status(void)
         eeg_acq_get_config_id()==EEG_ACQ_CONFIG_NORMAL && eeg_acq_get_normal_bias_mask()!=0);
     cJSON_AddBoolToObject(out,"wifi_available",s_wifi_ready);
     cJSON_AddBoolToObject(out,"wifi_connected",native_wifi_is_connected());
+    cJSON_AddBoolToObject(out,"wifi_associated",native_wifi_is_associated());
     cJSON_AddStringToObject(out,"ssid",cfg.ssid);
     cJSON_AddStringToObject(out,"ip",ip);
     cJSON_AddNumberToObject(out,"wifi_reason",reason);
@@ -168,6 +175,7 @@ static cJSON *manage(cJSON *in)
         else {
             native_wifi_enable(false); native_wifi_configure("","");
             memset(cfg.ssid,0,sizeof(cfg.ssid)); memset(cfg.password,0,sizeof(cfg.password)); cfg.wifi_mode=0;
+            cfg.factory_wifi_disabled = 1;
         }
     } else if (!strcmp(op,"set_network")) {
         const char *ssid=string(in,"ssid"), *password=string(in,"password"), *host=string(in,"host");
@@ -188,6 +196,7 @@ static cJSON *manage(cJSON *in)
                 out=error("wifi_connection_failed_old_config_preserved");
             } else {
                 strlcpy(cfg.ssid,ssid,sizeof(cfg.ssid)); strlcpy(cfg.password,password,sizeof(cfg.password)); cfg.wifi_mode=0;
+                cfg.factory_wifi_disabled = 0;
                 if (host) strlcpy(cfg.host,host,sizeof(cfg.host));
                 if (port) cfg.port=port->valueint;
                 native_wifi_enable(false);

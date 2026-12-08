@@ -1,3 +1,5 @@
+#include <stdint.h>
+
 #include "esp_err.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -25,6 +27,32 @@ static esp_err_t init_nvs(void)
     return err;
 }
 
+/* Keep management alive while only the ADS startup is retried. Do not reset
+ * the ESP or re-enter this path after normal acquisition has started. */
+static void start_acquisition_with_retry(const board_config_t *board)
+{
+    const ads1299_config_t ads = ads1299_default_config(board);
+    uint32_t attempt = 0;
+    while (true) {
+        if (attempt != UINT32_MAX) ++attempt;
+        const char *stage = "ADS ID/transport";
+        esp_err_t err = ads1299_init(&ads);
+        if (err == ESP_OK) {
+            stage = "registers/DRDY/acquisition";
+            err = eeg_acq_start(board);
+        }
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "ADS1299 acquisition ready after %lu attempt(s)", (unsigned long)attempt);
+            return;
+        }
+        const uint32_t wait_ms = attempt < 3U ? 1000U : 5000U;
+        ESP_LOGW(TAG, "ADS1299 boot attempt %lu failed at %s: %s; retry in %lu ms (USB management available)",
+                 (unsigned long)attempt, stage, esp_err_to_name(err), (unsigned long)wait_ms);
+        /* Round above the requested minimum, including non-kHz RTOS ticks. */
+        vTaskDelay(pdMS_TO_TICKS(wait_ms) + 1U);
+    }
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "ADS1299 P300 firmware: 8ch %u SPS USB/Wi-Fi EEG_BATCH v1",
@@ -35,11 +63,7 @@ void app_main(void)
 
     const board_config_t board = board_default_config();
     board_log_config(&board);
-    const ads1299_config_t ads = ads1299_default_config(&board);
-    if (ads1299_init(&ads) != ESP_OK || eeg_acq_start(&board) != ESP_OK) {
-        ESP_LOGE(TAG, "ADS1299 acquisition startup failed");
-        return;
-    }
+    start_acquisition_with_retry(&board);
 
     ESP_ERROR_CHECK(p300_stream_start());
 }

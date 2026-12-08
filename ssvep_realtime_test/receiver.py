@@ -29,7 +29,19 @@ def channel_metadata(payload):
         raise ValueError("未知的HTTP通道模式")
     if not valid:
         raise ValueError("channel_map 与HTTP通道模式不一致")
-    return {"channel_mode": mode, "channel_map": list(mapping)}
+    mask = payload.get("active_channel_mask",255)
+    if type(mask) is not int or not 1 <= mask <= 255:
+        raise ValueError("有效通道掩码非法")
+    result = {"channel_mode":mode, "channel_map":list(mapping)}
+    if "active_channel_mask" in payload: result["active_channel_mask"]=mask
+    if "source_active_channel_mask" in payload:
+        source = payload["source_active_channel_mask"]
+        if type(source) is not int or not 1<=source<=255:
+            raise ValueError("原始通道掩码非法")
+        expected=sum(1<<i for i,ch in enumerate(mapping) if source&(1<<(ch-1)))
+        if expected!=mask: raise ValueError("输出掩码与通道映射不一致")
+        result["source_active_channel_mask"]=source
+    return result
 
 
 def validate_packet(payload):
@@ -67,6 +79,7 @@ def validate_packet(payload):
     return {"data": data, "sampling_rate": int(fs), "timestamp": float(ts), "units": "uV",
             **({"markers": payload["markers"]} if "markers" in payload else {}),
             "device": payload.get("device", "unknown"), **metadata, **channel_metadata(payload),
+            **{key: payload[key] for key in ("bias", "bias_mask", "bias_verified") if key in payload},
             "simulation": payload.get("device") == "SSVEP_SIMULATOR"}
 
 
@@ -233,11 +246,14 @@ def worker_main(settings_dict, results, ready, stop, start_epoch, phase_value, c
                         # Keep legacy physical-channel calibration contexts
                         # compatible, while mapped inputs get a distinct scope.
                         context.update(channel_mode=packet["channel_mode"], channel_map=packet["channel_map"])
+                    mask=packet.get("active_channel_mask",255)
+                    if mask!=255: context["active_channel_mask"]=mask
+                    analyzer.active_channel_mask=mask
                     calibration.set_context(context)
                     analyzer.fullscale = fullscale
                     analyzer.range_source = "Monitor 实际量程" if known else "配置量程（未收到 Monitor 元信息）"
                     key = (fs, packet["simulation"], fullscale, known, packet.get("vref_v"), packet.get("pga_gain"),
-                           packet["device"], tuple(packet["channel_map"]))
+                           packet["device"], tuple(packet["channel_map"]), packet.get("active_channel_mask",255))
                     discontinuity = stream_key != key or (expected is not None and abs(ts - expected) > 2.5 / fs)
                     if discontinuity:
                         analyzer.reset()

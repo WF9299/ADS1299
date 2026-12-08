@@ -21,11 +21,15 @@ enum { EEG_ACQ_BIAS_SWITCH_OK=0, EEG_ACQ_BIAS_SWITCH_INVALID_REQUEST=2,
 #define ESP_RETURN_ON_ERROR(call, ...) do { int e=(call); if(e!=ESP_OK) return e; } while(0)
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
-static struct { uint8_t enabled_channel_mask; } s_config = {0xff};
+static struct { uint8_t enabled_channel_mask; uint16_t sample_rate_hz; } s_config = {0xff,1000};
 static bool s_initialized=true, s_running=true, s_paused=false, s_pause_requested=false;
 static bool s_normal_bias_verified=true;
 static bool s_gain_verified=true;
 static uint8_t s_normal_gain=12;
+static uint16_t s_normal_rate=1000, s_capture_rate=1000;
+static uint8_t s_normal_channel_mask=255, s_test_frequency=1, s_test_amplitude=0;
+#define EEG_ACQ_CONFIG_INTERNAL_TEST 3
+#define ADS1299_CHSET_GAIN12_TEST 0x55
 static uint8_t s_config_id=1, s_normal_bias_mask=0xff;
 static unsigned s_discard_samples;
 static const void *s_board=(void*)1;
