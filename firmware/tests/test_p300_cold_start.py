@@ -18,7 +18,7 @@ DRIVER_CASES = r"""
 int main(int argc,char **argv) {
     assert(argc==2);int which=atoi(argv[1]);
     board_config_t board=board_default_config();ads1299_config_t cfg=ads1299_default_config(&board);
-    if(which==0) {assert(ads1299_init(&cfg)==ESP_OK);assert(now_us>=522000);}
+    if(which==0) {assert(cfg.spi_clock_hz==3000000);assert(ads1299_init(&cfg)==ESP_OK);assert(now_us>=522000);}
     if(which==1) {
         for(unsigned kind=1;kind<=3;kind++) {id_kind=kind;
             for(unsigned i=0;i<30;i++) {assert(ads1299_init(&cfg)==ESP_ERR_INVALID_RESPONSE);assert(!s_initialized);}

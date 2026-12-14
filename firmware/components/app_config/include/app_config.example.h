@@ -13,7 +13,8 @@
 #define P300_EEG_ACQ_STATS_INTERVAL_MS          5000U
 /* Diagnostic only: UART logging in the acquisition task can stall sampling. */
 #define P300_LOG_ACQ_STATS                      0
-#define P300_EEG_ACQ_TASK_PRIORITY               12U
+/* Outrank LwIP (18) and sys_evt (20) on single-core C5; stay below esp_timer (22) and Wi-Fi (23). */
+#define P300_EEG_ACQ_TASK_PRIORITY              21U
 #define P300_IMPEDANCE_DC_SETTLE_MS             250U
 /* The quality-v2 profile fixes background/settle/measurement at 640/320/1280.
  * Legacy sample-count overrides are no longer used by the impedance analyzer. */

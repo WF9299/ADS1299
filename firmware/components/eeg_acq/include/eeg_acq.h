@@ -94,6 +94,7 @@ typedef struct {
     uint32_t low_level_recovery;
     uint32_t reinit_count;
     uint32_t buffered;
+    uint32_t torn_frames;
 } eeg_acq_stats_t;
 
 esp_err_t eeg_acq_start(const board_config_t *board);

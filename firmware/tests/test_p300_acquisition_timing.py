@@ -34,6 +34,16 @@ int main(void) {
     if (HOST_CASE==1) assert(stats.spi_fail==1 && s_bad_status_frames==1 && warnings==1);
     if (HOST_CASE==2) assert(stats.spi_fail==1 && s_bad_status_frames==0);
     if (HOST_CASE==3) assert(restarts==1 && stats.reinit_count==1);
+    if (HOST_CASE==4) {
+        assert(stats.torn_frames==1 && stats.spi_fail==1 && stats.missed_drdy==1);
+        assert(stats.low_level_recovery==0 && warnings==0 && pending_notifications==0);
+        assert(s_drdy_isr_count - pushed == 2U);
+    }
+    if (HOST_CASE==5) {
+        assert(stats.torn_frames==1 && stats.spi_fail==1 && stats.missed_drdy==0);
+        assert(stats.low_level_recovery==1 && warnings==0 && pending_notifications==0);
+        assert(s_drdy_isr_count - pushed == 1U);
+    }
     printf("PASS rate=%d diag=%d case=%d samples=%u max_interval_us=%u missed=%u\n",
            HOST_RATE,P300_LOG_ACQ_STATS,HOST_CASE,pushed,(unsigned)max_sample_interval,stats.missed_drdy);
     return 0;
@@ -97,3 +107,9 @@ class AcquisitionTimingTests(unittest.TestCase):
 
     def test_missing_drdy_still_restarts_stream(self):
         self.compile_run(case=3)
+
+    def test_mid_transfer_drdy_torn_frame_is_dropped_and_stale_notify_cleared(self):
+        self.compile_run(case=4)
+
+    def test_post_sclk_drdy_edge_drops_suspect_frame_and_reads_fresh_frame(self):
+        self.compile_run(case=5)

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .core import CHANNELS, LiveStream, Settings, Snapshot
+from .core import CHANNELS, METHOD_HFB_DIPOLE_CCA, LiveStream, Settings, Snapshot
 from .replay_files import Marker, Recording
 
 
@@ -26,6 +26,7 @@ class Timeline:
     markers: tuple[Marker, ...]
     frequencies: tuple[float, ...]
     stimulus_markers: bool
+    method: str = METHOD_HFB_DIPOLE_CCA
 
     def at(self, seconds: float) -> Snapshot:
         index = max(0, bisect_right(self.times, seconds) - 1)
@@ -37,6 +38,18 @@ class Timeline:
         confirmed = np.zeros(len(self.times), dtype=bool)
         for index, snapshot in enumerate(self.snapshots):
             if snapshot.result is None:
+                continue
+            if channel == 0:
+                if candidate >= len(snapshot.result.scores):
+                    continue
+                rho[index] = snapshot.result.scores[candidate]
+                if candidate < len(snapshot.result.fused_snr_db):
+                    noise_ratio = snapshot.result.fused_snr_db[candidate]
+                    if noise_ratio is not None:
+                        snr[index] = noise_ratio
+                confirmed[index] = (
+                    snapshot.decision is not None and snapshot.decision.confirmed_index == candidate
+                )
                 continue
             measure = next((item for item in snapshot.result.channels if item.channel == channel), None)
             if measure is None:
@@ -131,4 +144,4 @@ def analyze_recording(
                      for mark in marks if -0.01 <= mark.seconds <= duration + 0.01},
                     key=lambda mark: (mark.seconds, mark.code))
     return Timeline(duration, tuple(times), tuple(snapshots), recording.labels,
-                    tuple(events), settings.frequencies, recording.stimulus_markers)
+                    tuple(events), settings.frequencies, recording.stimulus_markers, settings.method)

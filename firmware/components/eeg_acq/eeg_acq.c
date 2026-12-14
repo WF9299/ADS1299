@@ -742,9 +742,14 @@ static esp_err_t capture_measurement_frames(uint16_t frame_count,
         }
 
         ads1299_frame_t frame = {0};
+        const uint32_t drdy_before = s_drdy_isr_count;
         esp_err_t err = ads1299_read_frame(&frame);
         if (err != ESP_OK) {
             return err;
+        }
+        if (s_drdy_isr_count != drdy_before) {
+            ESP_LOGE(TAG, "impedance frame torn by DRDY during SPI read");
+            return ESP_ERR_INVALID_RESPONSE;
         }
         if ((frame.status[0] & 0xF0U) != 0xC0U) {
             ESP_LOGE(TAG, "impedance frame status invalid: %02x %02x %02x",
@@ -1120,11 +1125,31 @@ static void restart_ads_stream(const char *reason)
 static void capture_sample(void)
 {
     ads1299_frame_t frame = {0};
+    const uint32_t drdy_before = s_drdy_isr_count;
     esp_err_t err = ads1299_read_frame(&frame);
+    const uint32_t drdy_after = s_drdy_isr_count;
     if (err != ESP_OK) {
         portENTER_CRITICAL(&s_mux);
         s_stats.spi_fail++;
         portEXIT_CRITICAL(&s_mux);
+        return;
+    }
+    /* In RDATAC mode, a DRDY falling edge during SPI transfer overwrites the
+     * shift register mid-frame even if status[0] already shifted out 0xC0. */
+    if (drdy_after != drdy_before) {
+        const uint32_t overrun_edges = drdy_after - drdy_before;
+        const bool drdy_cleared = (s_board != NULL && s_board->ads_drdy >= 0 &&
+                                   gpio_get_level(s_board->ads_drdy) != 0);
+        portENTER_CRITICAL(&s_mux);
+        s_stats.torn_frames++;
+        s_stats.spi_fail++;
+        if (drdy_cleared) {
+            s_stats.missed_drdy += overrun_edges;
+        }
+        portEXIT_CRITICAL(&s_mux);
+        /* Clear stale notification(s) from the overrun edge; if a fresh DRDY
+         * is still low, acq_task's low-level check immediately reads it. */
+        ulTaskNotifyTake(pdTRUE, 0);
         return;
     }
     if ((frame.status[0] & 0xF0U) != 0xC0U) {
@@ -1265,11 +1290,12 @@ static void acq_task(void *arg)
             eeg_acq_get_stats(&stats);
             ESP_LOGI(TAG,
                      "ADS1299 acq stats: drdy=%" PRIu32 " acq=%" PRIu32 " spi_fail=%" PRIu32
-                     " missed=%" PRIu32 " low_recover=%" PRIu32 " reinit=%" PRIu32
+                     " torn=%" PRIu32 " missed=%" PRIu32 " low_recover=%" PRIu32 " reinit=%" PRIu32
                      " ring_drop=%" PRIu32 " buffered=%" PRIu32 " drdy_level=%d",
                      stats.drdy_count,
                      stats.acquired_count,
                      stats.spi_fail,
+                     stats.torn_frames,
                      stats.missed_drdy,
                      stats.low_level_recovery,
                      stats.reinit_count,

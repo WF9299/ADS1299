@@ -90,7 +90,9 @@ static esp_err_t ads1299_spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len
         .tx_buffer = tx,
         .rx_buffer = rx,
     };
-    return spi_device_transmit(s_spi, &trans);
+    /* Dedicated single-device SPI bus with max 28 B transfer (~75 us at 3 MHz):
+     * polling avoids interrupt/context-switch jitter on single-core C5. */
+    return spi_device_polling_transmit(s_spi, &trans);
 }
 
 static esp_err_t ads1299_send_cmd(uint8_t cmd)
@@ -231,7 +233,8 @@ ads1299_config_t ads1299_default_config(const board_config_t *board)
 {
     ads1299_config_t config = {
         .board = board ? *board : board_default_config(),
-        .spi_clock_hz = 1 * 1000 * 1000,
+        /* 3 MHz: 27 B frame = 72 us, cs_hold = 9 cycles (3 us >= tSCCS), byte = 2.67 us >= 4*tCLK (tSDECODE) so 3-byte RREG/WREG remains datasheet-safe. */
+        .spi_clock_hz = 3 * 1000 * 1000,
         .enabled_channel_mask = P300_ADS_CHANNEL_MASK,
         .sample_rate_hz = P300_SAMPLE_RATE_HZ,
     };
@@ -937,8 +940,8 @@ esp_err_t ads1299_read_frame(ads1299_frame_t *frame)
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint8_t tx[1 + ADS1299_FRAME_BYTES] = {0};
-    uint8_t rx[sizeof(tx)] = {0};
+    _Alignas(4) uint8_t tx[1 + ADS1299_FRAME_BYTES] = {0};
+    _Alignas(4) uint8_t rx[sizeof(tx)] = {0};
     size_t offset = 0;
     size_t len = ADS1299_FRAME_BYTES;
     if (!s_rdatac) {

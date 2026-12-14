@@ -5,7 +5,7 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt5 import QtCore, QtWidgets
 
-from .core import Snapshot
+from .core import METHOD_CLASSIC_CCA, METHOD_HFB_DIPOLE_CCA, Snapshot
 from .replay import ReplayCancelled, Timeline, analyze_recording
 from .replay_files import FileChoice, load_recording, recording_choices
 
@@ -43,7 +43,7 @@ class TimelineView(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.timeline = None
-        self.channel = 1
+        self.channel = 0
         self._event_items = []
         self._snapshot = None
 
@@ -70,7 +70,7 @@ class TimelineView(QtWidgets.QWidget):
             plot.showGrid(x=True, y=True, alpha=0.16)
             plot.scene().sigMouseClicked.connect(lambda event, selected=plot: self._clicked(selected, event))
             layout.addWidget(plot, 1)
-        self.rho.setLabel("left", "CCA ρ")
+        self.rho.setLabel("left", "归一化比值 R")
         self.rho.hideAxis("bottom")
         self.rho.setYRange(0, 1, padding=0)
         self.snr.setLabel("left", "SNR (dB)")
@@ -92,6 +92,9 @@ class TimelineView(QtWidgets.QWidget):
         self.timeline = timeline
         shaded = timeline is not None and timeline.stimulus_markers
         self.legend.setText("绿点为已检出 · 蓝底为闪烁" if shaded else "绿点为已检出")
+        is_classic = timeline is not None and timeline.method == METHOD_CLASSIC_CCA
+        is_s2 = timeline is None or timeline.method == METHOD_HFB_DIPOLE_CCA
+        self.rho.setLabel("left", "CCA ρ" if is_classic else ("加权比值 R" if is_s2 else "归一化比值 R"))
         self._snapshot = None
         for plot, item in self._event_items:
             plot.removeItem(item)
@@ -121,13 +124,26 @@ class TimelineView(QtWidgets.QWidget):
     def _update_reading(self) -> None:
         index = self.frequency.currentIndex()
         result = self._snapshot.result if self._snapshot is not None else None
-        reading = next((data for data in result.channels if data.channel == self.channel), None) if result else None
-        if reading is None or index < 0:
+        if result is None or index < 0:
             self.reading.clear()
             return
-        snr = reading.snr_db[index]
+        if self.channel == 0:
+            if not result.scores or index >= len(result.scores):
+                self.reading.clear()
+                return
+            score = result.scores[index]
+            snr = result.fused_snr_db[index] if index < len(result.fused_snr_db) else None
+        else:
+            reading = next((data for data in result.channels if data.channel == self.channel), None)
+            if reading is None:
+                self.reading.clear()
+                return
+            score = reading.scores[index]
+            snr = reading.snr_db[index]
+        is_classic = self.timeline is not None and self.timeline.method == METHOD_CLASSIC_CCA
+        metric_label = f"ρ {score:.4f}" if is_classic else f"比值 R {score:.2f}"
         snr_label = f"{snr:.1f} dB" if snr is not None else "—"
-        self.reading.setText(f"ρ {reading.scores[index]:.4f}    ·    邻频 SNR {snr_label}")
+        self.reading.setText(f"{metric_label}    ·    邻频 SNR {snr_label}")
 
     def _draw_curves(self) -> None:
         index = self.frequency.currentIndex()
@@ -139,6 +155,13 @@ class TimelineView(QtWidgets.QWidget):
             return
         x = np.asarray(self.timeline.times)
         rho, snr, confirmed = self.timeline.series(self.channel, index)
+        if self.timeline.method == METHOD_CLASSIC_CCA:
+            self.rho.setYRange(0, 1, padding=0)
+        else:
+            finite = rho[np.isfinite(rho)]
+            base = 3.0 if self.timeline.method == METHOD_HFB_DIPOLE_CCA else 4.0
+            top = float(finite.max()) if len(finite) else base
+            self.rho.setYRange(0, max(base, top * 1.15), padding=0)
         self.rho_curve.setData(x, rho)
         self.snr_curve.setData(x, snr)
         self.detected.setData(x[confirmed], rho[confirmed])

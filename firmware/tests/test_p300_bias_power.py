@@ -8,13 +8,15 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.p300_bias import (
     BiasControlClient, BiasFlags, BiasOperation, BiasProtocolError, BiasResultData,
     BiasSetOutcome, BiasStatus, BiasTimeoutError, build_bias_control_request,
     build_bias_control_result, parse_bias_control_request, parse_bias_control_result,
 )
-from tools.p300_common import batch_to_record, crc32c
+from tools.p300_common import EegBatch, batch_to_record, crc32c
 from tools.p300_serial import SerialSession
 from tools.p300_simulator import SelfTestControlServer, SignalGenerator
 from tools import p300_monitor
@@ -175,6 +177,108 @@ class BiasPowerGuiTests(unittest.TestCase):
         self.assertIsNone(self.window.bias_actual_mask)
         self.assertIn('未知', self.window.bias_actual_label.text())
         self.assertFalse(self.window.bias_apply_button.isEnabled())
+
+    def _feed_live_contact(self, codes: np.ndarray, *, rate: int = 250, mask: int = 0xFF) -> None:
+        config = {
+            'sampling_rate': rate,
+            'sample_rate_hz': rate,
+            'pga_gain': 12,
+            'vref_v': 4.5,
+            'active_channel_mask': mask,
+        }
+        self.window.model.set_config(config)
+        batch = EegBatch(
+            1, 1, 0, 1_000_000, codes.astype(np.int32), np.zeros(len(codes), dtype=np.uint8)
+        )
+        self.window.live_contact.ingest(batch, config)
+        self.window._refresh_live_contact()
+
+    def test_bias_safeguard_banner_alerts_on_saturated_channel_and_one_click_excludes(self):
+        self.deliver(0xFF)
+        uv_per_code = 4.5e6 / (12.0 * 8_388_607.0)
+        n = np.arange(250, dtype=np.float64)
+        uv = np.repeat((5.0 * np.sin(2.0 * np.pi * 10.0 * n / 250.0))[:, None], 8, axis=1)
+        codes = np.rint(uv / uv_per_code).astype(np.int32)
+        codes[0, 3] = 8_388_607  # saturated CH4
+        self._feed_live_contact(codes)
+
+        self.assertFalse(self.window.bias_alert_banner.isHidden())
+        self.assertFalse(self.window.bias_safeguard_hint.isHidden())
+        self.assertIn('CH4', self.window.bias_alert_label.text())
+        self.assertTrue(self.window.bias_alert_fix_button.isEnabled())
+
+        client = Mock()
+        client.start_set.return_value = 56
+        self.window._ensure_bias_client = lambda: client
+        self.window._apply_safe_bias_mask()
+        client.start_set.assert_called_once_with(0xF7)
+
+        self.window.bias_last_request_id = 56
+        self.window.bias_pending = True
+        result = BiasResultData(56, BiasStatus.OK, 0xF7, 0xF7, CAP, 80)
+        self.window._handle_bias_event({
+            'state': 'result',
+            'request_id': 56,
+            'result': BiasSetOutcome(result, 0xF7, 56),
+        })
+        self.assertTrue(self.window.bias_alert_banner.isHidden())
+        self.assertTrue(self.window.bias_safeguard_hint.isHidden())
+
+    def test_bias_safeguard_respects_recording_interlock_and_empty_safe_mask(self):
+        self.deliver(0xFF)
+        uv_per_code = 4.5e6 / (12.0 * 8_388_607.0)
+        n = np.arange(250, dtype=np.float64)
+        uv = np.repeat((5.0 * np.sin(2.0 * np.pi * 10.0 * n / 250.0))[:, None], 8, axis=1)
+        codes = np.rint(uv / uv_per_code).astype(np.int32)
+        codes[0, 3] = 8_388_607
+        self._feed_live_contact(codes)
+
+        self.window.writer = Mock()
+        self.window._update_bias_controls()
+        self.assertFalse(self.window.bias_alert_banner.isHidden())
+        self.assertFalse(self.window.bias_alert_fix_button.isEnabled())
+        self.assertIn('记录或 HTTP', self.window.bias_alert_label.text())
+
+        self.window.writer = None
+        self.deliver(0x08)  # Only CH4 in BIAS -> safe_mask == 0
+        self.assertFalse(self.window.bias_alert_banner.isHidden())
+        self.assertFalse(self.window.bias_alert_fix_button.isEnabled())
+        self.assertIn('无剩余可用', self.window.bias_alert_fix_button.text())
+
+    def test_live_contact_table_shows_m2_columns_and_alerts(self):
+        self.assertEqual(self.window.live_contact_table.columnCount(), 8)
+        uv_per_code = 4.5e6 / (12.0 * 8_388_607.0)
+        n = np.arange(250, dtype=np.float64)
+        uv = np.zeros((250, 8), dtype=np.float64)
+        uv += 5.0 * np.sin(2.0 * np.pi * 10.0 * n[:, None] / 250.0)
+        # High EMG on CH2
+        uv[:, 1] += 6.0 * np.sin(2.0 * np.pi * 73.0 * n / 250.0)
+        codes = np.rint(uv / uv_per_code).astype(np.int32)
+        codes[0, 3] = 8_388_607  # saturated CH4
+        self._feed_live_contact(codes)
+
+        self.assertEqual(self.window.live_contact_table.item(0, 7).text(), '正常')
+        self.assertIn('肌电', self.window.live_contact_table.item(1, 7).text())
+        self.assertEqual(self.window.live_contact_table.item(3, 4).text(), '削顶')
+        self.assertEqual(self.window.live_contact_table.item(3, 7).text(), '削顶')
+
+    def test_one_arm_pga_railing_shows_amber_common_mode_banner_without_exclude_button(self):
+        self.deliver(0xFF)
+        uv_per_code = 4.5e6 / (12.0 * 8_388_607.0)
+        n = np.arange(250, dtype=np.float64)
+        uv = np.repeat((5.0 * np.sin(2.0 * np.pi * 10.0 * n / 250.0))[:, None], 8, axis=1)
+        cm = 600.0 * np.sin(2.0 * np.pi * 50.0 * n / 250.0) + 12.0 * np.sin(2.0 * np.pi * 15.0 * n / 250.0)
+        uv[:, 0] = cm
+        uv[:, 5] = -cm
+        codes = np.rint(uv / uv_per_code).astype(np.int32)
+        self._feed_live_contact(codes)
+
+        self.assertFalse(self.window.bias_alert_banner.isHidden())
+        self.assertTrue(self.window.bias_alert_fix_button.isHidden())
+        self.assertIn('单臂 PGA', self.window.bias_alert_label.text())
+        self.assertIn('#8a4b08', self.window.bias_alert_banner.styleSheet())
+        self.assertIn('单臂贴轨', self.window.live_contact_table.item(0, 7).text())
+        self.assertIn('单臂贴轨', self.window.live_contact_table.item(5, 7).text())
 
 
 if __name__ == '__main__':

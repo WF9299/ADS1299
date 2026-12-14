@@ -47,9 +47,14 @@ if ($acqSource -match 'xTaskCreatePinnedToCore' -or $acqSource -notmatch 'xTaskC
 
 $protocol = Get-Content -LiteralPath (Join-Path $componentsRoot 'p300_stream\include\p300_protocol.h') -Raw
 $config = Get-Content -LiteralPath (Join-Path $componentsRoot 'app_config\include\app_config.h') -Raw
-if ($config -notmatch '#define\s+P300_EEG_ACQ_TASK_PRIORITY\s+12U' -or
+$configExample = Get-Content -LiteralPath (Join-Path $componentsRoot 'app_config\include\app_config.example.h') -Raw
+if ($config -notmatch '#define\s+P300_EEG_ACQ_TASK_PRIORITY\s+21U' -or
+    $configExample -notmatch '#define\s+P300_EEG_ACQ_TASK_PRIORITY\s+21U' -or
     $acqSource -notmatch 'P300_EEG_ACQ_TASK_PRIORITY') {
-    throw 'C5 acquisition task must outrank stream and marker tasks.'
+    throw 'C5 acquisition task priority must be 21U to outrank LwIP, sys_evt, stream, and marker tasks.'
+}
+if (!$acqSource.Contains('drdy_after != drdy_before') -or !$acqSource.Contains('torn_frames')) {
+    throw 'C5 acquisition loop must detect and discard DRDY-torn SPI frames.'
 }
 foreach ($required in @(
     '#define P300_EEG_CHANNELS 8U',
@@ -87,6 +92,9 @@ foreach ($requiredTxControl in @(
 }
 
 $adsSource = Get-Content -LiteralPath (Join-Path $componentsRoot 'ads1299\ads1299.c') -Raw
+if (!$adsSource.Contains('spi_device_polling_transmit')) {
+    throw 'ADS1299 SPI driver must use spi_device_polling_transmit for deterministic frame timing.'
+}
 foreach ($requiredSelfTest in @(
     '#define ADS1299_CHSET_GAIN12_SHORT 0x51',
     'ads1299_apply_internal_short_config',

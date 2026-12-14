@@ -13,8 +13,16 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from firmware.tools.p300_recording import CAPTURE_DIR, start_recording
 from ssvep_realtime_test.receiver import HTTP_PATH, create_server
 
-from .core import CHANNELS, LiveStream, Settings, parse_frequencies
-from .detection import DetectionSettings
+from .core import (
+    CHANNELS,
+    METHOD_CLASSIC_CCA,
+    METHOD_HFB_DIPOLE_CCA,
+    METHOD_NORM_CCA,
+    LiveStream,
+    Settings,
+    parse_frequencies,
+)
+from .detection import DetectionSettings, default_detection
 from .replay_ui import ReplayJob, TimelineView
 
 
@@ -36,6 +44,7 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
         self.receiver = self.receiver_thread = self.packets = None
         self.writer = None
         self._last_result = None
+        self._last_decision = None
         self._measurements = {}
         self._decisions = {}
         self._job = None
@@ -142,12 +151,33 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
         config.setMaximumWidth(290)
         controls = QtWidgets.QVBoxLayout(config)
         controls.addWidget(QtWidgets.QLabel("候选频率（Hz）"))
+        self.freq_preset = QtWidgets.QComboBox()
+        presets = (
+            ("14–22 Hz 精细扫描 (0.5 Hz)", ", ".join(f"{14 + 0.5 * i:g}" for i in range(17))),
+            ("11–24 Hz 常见 6 目标", "12, 14, 16, 18, 20, 22"),
+            ("11–24 Hz 宽带扫描 (1 Hz)", ", ".join(str(hz) for hz in range(11, 25))),
+            ("11–24 Hz 精细扫描 (0.5 Hz)", ", ".join(f"{11 + 0.5 * i:g}" for i in range(27))),
+        )
+        for label, value in presets:
+            self.freq_preset.addItem(label, value)
+        self.freq_preset.currentIndexChanged.connect(self._apply_freq_preset)
+        controls.addWidget(self.freq_preset)
         self.frequencies = QtWidgets.QPlainTextEdit(", ".join(f"{hz:g}" for hz in self.settings.frequencies))
-        self.frequencies.setPlaceholderText("例如 12, 15, 18, 20")
+        self.frequencies.setPlaceholderText("例如 12, 14, 16, 18, 20, 22")
         self.frequencies.setMaximumHeight(85)
         controls.addWidget(self.frequencies)
 
         parameters = QtWidgets.QFormLayout()
+        self.method = QtWidgets.QComboBox()
+        self.method.addItem("双极质量加权谐波 CCA（S2 推荐）", METHOD_HFB_DIPOLE_CCA)
+        self.method.addItem("抗 1/f 归一化 CCA (Top-3)", METHOD_NORM_CCA)
+        self.method.addItem("经典标准 CCA", METHOD_CLASSIC_CCA)
+        self.method.setToolTip(
+            "S2 在物理单极与两两双极差分的基础上，新增宽带 PC1 去共模与 OLS 增益匹配差分以对抗耳夹不均等共模噪声，"
+            "按 1:0.55:0.25:0.15 谐波衰减、M2 质量 L2 加权融合，并剔除非线性贴轨通道；"
+            "也可切换至 Top-3 归一化 CCA 或经典 CCA 对比。"
+        )
+        parameters.addRow("分析算法", self.method)
         self.window_s = QtWidgets.QDoubleSpinBox()
         self.window_s.setRange(1, 10)
         self.window_s.setDecimals(1)
@@ -159,24 +189,27 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
         self.harmonics.setRange(1, 4)
         self.harmonics.setValue(self.settings.harmonics)
         parameters.addRow("谐波数", self.harmonics)
+        self.min_rho_label = QtWidgets.QLabel("比值门限")
         self.min_rho = QtWidgets.QDoubleSpinBox()
-        self.min_rho.setRange(0, 1)
-        self.min_rho.setDecimals(3)
-        self.min_rho.setSingleStep(0.010)
+        self.min_rho.setRange(0, 20)
+        self.min_rho.setDecimals(2)
+        self.min_rho.setSingleStep(0.10)
         self.min_rho.setValue(self.settings.detection.min_rho)
-        parameters.addRow("ρ 门限", self.min_rho)
+        parameters.addRow(self.min_rho_label, self.min_rho)
+        self.min_margin_label = QtWidgets.QLabel("Δ比值门限")
         self.min_margin = QtWidgets.QDoubleSpinBox()
-        self.min_margin.setRange(0, 1)
-        self.min_margin.setDecimals(3)
-        self.min_margin.setSingleStep(0.005)
+        self.min_margin.setRange(0, 20)
+        self.min_margin.setDecimals(2)
+        self.min_margin.setSingleStep(0.01)
         self.min_margin.setValue(self.settings.detection.min_margin)
-        self.min_margin.setToolTip("第一名与第二名的相关系数之差。只有一个候选时无需比较。")
-        parameters.addRow("Δρ 门限", self.min_margin)
+        self.min_margin.setToolTip("第一名与第二名的指标之差。只有一个候选时无需比较。")
+        parameters.addRow(self.min_margin_label, self.min_margin)
         self.min_windows = QtWidgets.QSpinBox()
         self.min_windows.setRange(1, 20)
         self.min_windows.setValue(self.settings.detection.min_windows)
         self.min_windows.setToolTip("同一频率连续多少个新窗口排名第一且达到门限。")
         parameters.addRow("连续窗口", self.min_windows)
+        self.method.currentIndexChanged.connect(self._on_method_changed)
         controls.addLayout(parameters)
         controls.addWidget(QtWidgets.QLabel("物理通道"))
         boxes = QtWidgets.QGridLayout()
@@ -198,8 +231,8 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
 
         results = QtWidgets.QVBoxLayout()
         body.addLayout(results, 1)
-        self.table = QtWidgets.QTableWidget(len(CHANNELS), 7)
-        self.table.setHorizontalHeaderLabels(("通道", "检出频率", "最高相关", "ρ", "Δρ", "邻频 SNR (dB)", "状态"))
+        self.table = QtWidgets.QTableWidget(len(CHANNELS) + 1, 7)
+        self.table.setHorizontalHeaderLabels(("通道", "检出频率", "最高候选", "比值 R", "ΔR", "邻频 SNR (dB)", "状态"))
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
@@ -211,26 +244,27 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
         self.table.horizontalHeader().setFixedHeight(28)
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setFixedHeight(224)
-        self.table.horizontalHeaderItem(5).setToolTip("同一分析窗内，最高相关候选的基频相对邻近频率的功率比。")
-        for row, channel in enumerate(CHANNELS):
+        self.table.setFixedHeight(250)
+        self.table.horizontalHeaderItem(5).setToolTip("同一分析窗内，最高候选的基频相对邻近频率的功率比。")
+        for row in range(len(CHANNELS) + 1):
+            first = self._row_label(row)
             for column in range(self.table.columnCount()):
-                item = QtWidgets.QTableWidgetItem(f"CH{channel}" if column == 0 else "—")
+                item = QtWidgets.QTableWidgetItem(first if column == 0 else "—")
                 item.setTextAlignment(QtCore.Qt.AlignCenter)
                 self.table.setItem(row, column, item)
         self.table.selectRow(0)
         results.addWidget(self.table)
 
-        self.headline = QtWidgets.QLabel("CH1 相关系数")
+        self.headline = QtWidgets.QLabel("双极加权融合 归一化比值")
         self.headline.setObjectName("headline")
         results.addWidget(self.headline)
         self.chart = pg.PlotWidget(background=PANEL, enableMenu=False)
         self.chart.setMouseEnabled(x=False, y=False)
         self.chart.hideButtons()
         self.chart.showGrid(y=True, alpha=0.18)
-        self.chart.setLabel("left", "CCA ρ")
+        self.chart.setLabel("left", "加权比值 R")
         self.chart.setLabel("bottom", "候选频率（Hz）")
-        self.chart.setYRange(0, 1, padding=0.03)
+        self.chart.setYRange(0, 3.0, padding=0.03)
         self.chart.scene().sigMouseMoved.connect(self._hover_bar)
         self.plots = QtWidgets.QTabWidget()
         self.plots.addTab(self.chart, "候选频率")
@@ -279,6 +313,39 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
     def _update_endpoint(self) -> None:
         self.endpoint.setText(f"http://127.0.0.1:{self.port.value()}{HTTP_PATH}")
 
+    def _row_label(self, row: int, method: str | None = None) -> str:
+        active_method = method or self.settings.method
+        if row == 0:
+            if active_method == METHOD_CLASSIC_CCA:
+                return "联合 CCA"
+            if active_method == METHOD_NORM_CCA:
+                return "融合 (Top-3)"
+            return "双极加权融合"
+        return f"CH{CHANNELS[row - 1]}"
+
+    def _apply_freq_preset(self, index: int) -> None:
+        preset = self.freq_preset.itemData(index)
+        if preset:
+            self.frequencies.setPlainText(preset)
+
+    def _selected_channel(self) -> int:
+        row = max(0, self.table.currentRow())
+        return 0 if row == 0 else CHANNELS[row - 1]
+
+    def _on_method_changed(self) -> None:
+        method = self.method.currentData()
+        is_classic = method == METHOD_CLASSIC_CCA
+        self.min_rho_label.setText("ρ 门限" if is_classic else "比值门限")
+        self.min_margin_label.setText("Δρ 门限" if is_classic else "Δ比值门限")
+        self.min_rho.setDecimals(3 if is_classic else 2)
+        self.min_rho.setSingleStep(0.010 if is_classic else 0.10)
+        self.min_margin.setDecimals(3 if is_classic else 2)
+        self.min_margin.setSingleStep(0.005 if is_classic else 0.01)
+        defaults = default_detection(method)
+        self.min_rho.setValue(defaults.min_rho)
+        self.min_margin.setValue(defaults.min_margin)
+        self.min_windows.setValue(defaults.min_windows)
+
     def _configure_chart(self) -> None:
         self.chart.clear()
         n = len(self.settings.frequencies)
@@ -289,20 +356,44 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
         self.chart.setXRange(-0.65, n - 0.35, padding=0)
         self.bars = pg.BarGraphItem(x=list(range(n)), height=[0.0] * n, width=0.77, brush=BLUE, pen=None)
         self.chart.addItem(self.bars)
+        self.threshold_line = pg.InfiniteLine(
+            angle=0, pos=self.settings.detection.min_rho,
+            pen=pg.mkPen(AMBER, style=QtCore.Qt.DashLine, width=1.2),
+        )
+        self.chart.addItem(self.threshold_line, ignoreBounds=True)
+        is_classic = self.settings.method == METHOD_CLASSIC_CCA
+        is_s2 = self.settings.method == METHOD_HFB_DIPOLE_CCA
+        self.chart.setLabel("left", "CCA ρ" if is_classic else ("加权比值 R" if is_s2 else "归一化比值 R"))
+        self.table.setHorizontalHeaderLabels((
+            "通道", "检出频率", "最高候选",
+            "ρ" if is_classic else "比值 R",
+            "Δρ" if is_classic else "ΔR",
+            "邻频 SNR (dB)", "状态",
+        ))
 
     def _hover_bar(self, scene_point) -> None:
-        channel = CHANNELS[max(0, self.table.currentRow())]
-        measurement = self._measurements.get(channel)
-        if measurement is None or not self.chart.plotItem.sceneBoundingRect().contains(scene_point):
+        channel = self._selected_channel()
+        if channel == 0:
+            scores = self._last_result.scores if self._last_result else ()
+            snrs = self._last_result.fused_snr_db if self._last_result else ()
+            title = self._row_label(0)
+        else:
+            measurement = self._measurements.get(channel)
+            scores = measurement.scores if measurement else ()
+            snrs = measurement.snr_db if measurement else ()
+            title = f"CH{channel}"
+        if not scores or not self.chart.plotItem.sceneBoundingRect().contains(scene_point):
             self.hover.clear()
             return
         index = round(self.chart.plotItem.vb.mapSceneToView(scene_point).x())
         if 0 <= index < len(self.settings.frequencies):
-            snr = measurement.snr_db[index]
+            snr = snrs[index] if index < len(snrs) else None
             level = f"{snr:.1f} dB" if snr is not None else "—"
+            is_classic = self.settings.method == METHOD_CLASSIC_CCA
+            metric = f"ρ {scores[index]:.4f}" if is_classic else f"比值 R {scores[index]:.2f}"
             self.hover.setText(
-                f"CH{channel}    {self.settings.frequencies[index]:g} Hz    "
-                f"ρ {measurement.scores[index]:.4f}    邻频 SNR {level}"
+                f"{title}    {self.settings.frequencies[index]:g} Hz    "
+                f"{metric}    邻频 SNR {level}"
             )
         else:
             self.hover.clear()
@@ -316,12 +407,14 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
                 detection=DetectionSettings(
                     self.min_rho.value(), self.min_margin.value(), self.min_windows.value(),
                 ),
+                method=self.method.currentData(),
             )
         except ValueError as exc:
             self.setting_message.setText(str(exc))
             return
         self.settings = settings
         self.stream.configure(settings)
+        self._set_channel_labels(self._timeline.labels if self._file_mode and self._timeline else ())
         self._configure_chart()
         self._show_result(None)
         self.setting_message.setText("设置已应用")
@@ -415,10 +508,11 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
             self._load_file(self._file_path, self._choices, self._choices[index])
 
     def _set_channel_labels(self, labels=()) -> None:
-        for row, channel in enumerate(CHANNELS):
+        self.table.item(0, 0).setText(self._row_label(0))
+        for index, channel in enumerate(CHANNELS):
             name = f"CH{channel}"
-            label = labels[row] if row < len(labels) else name
-            self.table.item(row, 0).setText(name if label == name else f"{name} {label}")
+            label = labels[index] if index < len(labels) else name
+            self.table.item(index + 1, 0).setText(name if label == name else f"{name} {label}")
 
     def _return_live(self) -> None:
         if self._job is not None:
@@ -472,9 +566,9 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
         self._render_snapshot(snapshot, prefix)
         self.timeline_view.set_position(self._position, snapshot)
 
-    def _select_channel(self, row: int, *_args) -> None:
+    def _select_channel(self, _row: int, *_args) -> None:
         self._show_channel_chart()
-        self.timeline_view.set_channel(CHANNELS[max(0, row)])
+        self.timeline_view.set_channel(self._selected_channel())
 
     def _toggle_recording(self) -> None:
         if self.writer is not None:
@@ -584,26 +678,57 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
         detail = "回放分析" if self._file_mode and snapshot.state == "ready" else snapshot.detail
         self.status.setText(f"{prefix}{detail}{rate}  ·  分析窗 {self.settings.window_s:g} 秒")
         if snapshot.result is not self._last_result:
-            self._show_result(snapshot.result, snapshot.channel_decisions)
+            self._show_result(snapshot.result, snapshot.channel_decisions, snapshot.decision)
 
     def _gate_state(self, decision) -> str:
+        is_classic = self.settings.method == METHOD_CLASSIC_CCA
         reasons = []
         if decision.below_rho:
-            reasons.append("ρ")
+            reasons.append("ρ" if is_classic else "比值")
         if decision.below_margin:
-            reasons.append("Δρ")
+            reasons.append("Δρ" if is_classic else "Δ比值")
         if reasons:
             return "、".join(reasons) + " 低于门限"
         if decision.confirmed_index is not None:
             return f"连续 {decision.consecutive} 窗达标"
         return f"待确认 {decision.consecutive}/{self.settings.detection.min_windows} 窗"
 
-    def _show_result(self, result, decisions=()) -> None:
+    def _format_score(self, score: float) -> str:
+        return f"{score:.4f}" if self.settings.method == METHOD_CLASSIC_CCA else f"{score:.2f}"
+
+    def _show_result(self, result, decisions=(), fused_decision=None) -> None:
         self._last_result = result
+        self._last_decision = fused_decision
         self._measurements = {item.channel: item for item in result.channels} if result else {}
         self._decisions = dict(decisions)
         excluded = dict(result.excluded_channels) if result else {}
-        for row, channel in enumerate(CHANNELS):
+
+        # Row 0: fused / multi-channel summary
+        fused_confirmed = False
+        if result is None or not result.scores or fused_decision is None or not fused_decision.order:
+            fused_state = "无可用通道" if result is not None else "等待数据"
+            fused_cells = ("—", "—", "—", "—", "—", fused_state)
+        else:
+            best = fused_decision.order[0]
+            frequency = f"{self.settings.frequencies[best]:g} Hz"
+            margin = self._format_score(fused_decision.margin) if fused_decision.margin is not None else "—"
+            snr = result.fused_snr_db[best] if best < len(result.fused_snr_db) else None
+            fused_confirmed = fused_decision.confirmed_index is not None
+            fused_cells = (
+                frequency if fused_confirmed else "未检出",
+                frequency,
+                self._format_score(result.scores[best]),
+                margin,
+                f"{snr:.1f}" if snr is not None else "—",
+                self._gate_state(fused_decision),
+            )
+        for column, value in enumerate(fused_cells, 1):
+            self.table.item(0, column).setText(value)
+        self.table.item(0, 1).setForeground(QtGui.QColor(TEAL if fused_confirmed else MUTED))
+
+        # Rows 1..8: per-channel CH1..CH8
+        for index, channel in enumerate(CHANNELS):
+            row = index + 1
             measurement = self._measurements.get(channel)
             confirmed = False
             if measurement is None:
@@ -613,12 +738,16 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
                 decision = self._decisions[channel]
                 best = decision.order[0]
                 frequency = f"{self.settings.frequencies[best]:g} Hz"
-                margin = f"{decision.margin:.4f}" if decision.margin is not None else "—"
+                margin = self._format_score(decision.margin) if decision.margin is not None else "—"
                 snr = measurement.snr_db[best]
                 confirmed = decision.confirmed_index is not None
                 cells = (
-                    frequency if confirmed else "未检出", frequency, f"{measurement.scores[best]:.4f}",
-                    margin, f"{snr:.1f}" if snr is not None else "—", self._gate_state(decision),
+                    frequency if confirmed else "未检出",
+                    frequency,
+                    self._format_score(measurement.scores[best]),
+                    margin,
+                    f"{snr:.1f}" if snr is not None else "—",
+                    self._gate_state(decision),
                 )
             for column, value in enumerate(cells, 1):
                 self.table.item(row, column).setText(value)
@@ -630,24 +759,50 @@ class AnalyzerWindow(QtWidgets.QMainWindow):
         else:
             low, high = result.band
             notches = "/".join(map(str, result.notches))
-            text = f"有数据通道 {len(result.used_channels)}/{len(CHANNELS)}    ·    CCA 带通 {low:g}–{high:g} Hz"
+            algo_label = (
+                "经典 CCA"
+                if self.settings.method == METHOD_CLASSIC_CCA
+                else ("双极质量加权谐波 CCA" if self.settings.method == METHOD_HFB_DIPOLE_CCA else "抗 1/f 归一化 CCA")
+            )
+            text = f"{algo_label}    ·    有数据通道 {len(result.used_channels)}/{len(CHANNELS)}    ·    带通 {low:g}–{high:g} Hz"
             if notches:
-                text += f"    ·    陷波 {notches} Hz"
+                text += f"    ·    精确去工频 {notches} Hz"
+            if result.railed_channels:
+                railed_text = ", ".join(f"CH{ch}" for ch in result.railed_channels)
+                text += f"    ·    单臂贴轨已降权排除：{railed_text}"
             self.quality.setText(text)
 
     def _show_channel_chart(self) -> None:
-        channel = CHANNELS[max(0, self.table.currentRow())]
-        self.headline.setText(f"CH{channel} 相关系数")
+        channel = self._selected_channel()
+        is_classic = self.settings.method == METHOD_CLASSIC_CCA
+        metric_title = "相关系数" if is_classic else "归一化比值"
+        self.headline.setText(f"{self._row_label(self.table.currentRow())} {metric_title}")
         self.hover.clear()
-        measurement = self._measurements.get(channel)
-        if measurement is None:
+        if channel == 0:
+            scores = self._last_result.scores if self._last_result else ()
+            decision = self._last_decision
+        else:
+            measurement = self._measurements.get(channel)
+            scores = measurement.scores if measurement else ()
+            decision = self._decisions.get(channel)
+        self.threshold_line.setValue(self.settings.detection.min_rho)
+        default_top = (
+            1.0
+            if is_classic
+            else (max(3.0, self.settings.detection.min_rho * 1.35) if self.settings.method == METHOD_HFB_DIPOLE_CCA else max(4.0, self.settings.detection.min_rho * 1.25))
+        )
+        if not scores or decision is None or not decision.order:
+            self.chart.setYRange(0, default_top, padding=0.03)
             self.bars.setOpts(height=[0.0] * len(self.settings.frequencies), brush=BLUE, brushes=None)
             return
-        decision = self._decisions[channel]
         best = decision.order[0]
         highlight = TEAL if decision.confirmed_index is not None else AMBER
-        self.bars.setOpts(height=measurement.scores,
-                          brushes=[highlight if i == best else BLUE for i in range(len(measurement.scores))])
+        top = 1.0 if is_classic else max(default_top, max(scores) * 1.15)
+        self.chart.setYRange(0, top, padding=0.03)
+        self.bars.setOpts(
+            height=scores,
+            brushes=[highlight if i == best else BLUE for i in range(len(scores))],
+        )
 
     def closeEvent(self, event) -> None:
         if self._job is not None:

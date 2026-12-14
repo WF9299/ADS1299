@@ -38,6 +38,7 @@ typedef struct {int clock_speed_hz,mode,spics_io_num;uint8_t cs_ena_posttrans;in
 esp_err_t spi_bus_initialize(int,const spi_bus_config_t *,int);
 esp_err_t spi_bus_add_device(int,const spi_device_interface_config_t *,spi_device_handle_t *);
 esp_err_t spi_device_transmit(spi_device_handle_t,spi_transaction_t *);
+esp_err_t spi_device_polling_transmit(spi_device_handle_t,spi_transaction_t *);
 #ifndef HOST_TICK_RATE
 #define HOST_TICK_RATE 1000
 #endif
@@ -59,4 +60,4 @@ void *heap_caps_calloc(size_t,size_t,unsigned);
 #define P300_ADS_CHANNEL_MASK 255
 #define P300_SAMPLE_RATE_HZ 1000
 #define P300_ADS1299_INTERNAL_TEST 0
-#define P300_EEG_ACQ_TASK_PRIORITY 10
+#define P300_EEG_ACQ_TASK_PRIORITY 21U

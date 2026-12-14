@@ -70,7 +70,7 @@ esp_err_t spi_bus_add_device(int host,const spi_device_interface_config_t *cfg,s
     if(injected(F_ADD))return ESP_ERR_NO_MEM;
     assert(devices==0);++devices;*out=(void *)(uintptr_t)1;return ESP_OK;
 }
-esp_err_t spi_device_transmit(spi_device_handle_t dev,spi_transaction_t *t) {
+esp_err_t spi_device_polling_transmit(spi_device_handle_t dev,spi_transaction_t *t) {
     assert(dev && devices==1);assert(now_us-reset_release_us>=20000);
     if(injected(F_TRANSFER))return ESP_FAIL;
     const uint8_t *tx=t->tx_buffer;uint8_t *rx=t->rx_buffer;size_t n=t->length/8;
@@ -102,6 +102,9 @@ esp_err_t spi_device_transmit(spi_device_handle_t dev,spi_transaction_t *t) {
     assert(n==27 || n==28);assert(converting);++frames;
     rx[n==28?1:0]=(fault==F_BAD_FRAME)?0:0xc0;
     next_drdy_us=now_us+period_us();return ESP_OK;
+}
+esp_err_t spi_device_transmit(spi_device_handle_t dev,spi_transaction_t *t) {
+    return spi_device_polling_transmit(dev,t);
 }
 esp_err_t gpio_set_intr_type(int pin,int type) {(void)pin;(void)type;return injected(F_INTR)?ESP_FAIL:ESP_OK;}
 esp_err_t gpio_install_isr_service(int flags) {(void)flags;if(isr_service)return ESP_ERR_INVALID_STATE;isr_service=true;return ESP_OK;}

@@ -35,7 +35,12 @@ from tools.p300_impedance import (
     build_impedance_report,
 )
 from tools.p300_impedance_quality import assess_impedance
-from tools.p300_live_contact import LiveContactAnalyzer
+from tools.p300_live_contact import (
+    BiasSafeguardResult,
+    ContactSnapshot,
+    LiveContactAnalyzer,
+    evaluate_bias_safeguard,
+)
 from tools.p300_recording import CAPTURE_DIR, JsonlWriter, start_recording
 from tools.p300_http_push import (
     HTTP_CHANNEL_MODES,
@@ -430,6 +435,8 @@ if QtWidgets is not None:
             self.http_sender: HttpJsonSender | None = None
             self.impedance_client: ImpedanceClient | None = None
             self.live_contact = LiveContactAnalyzer()
+            self._last_live_contact_snapshot = ContactSnapshot("waiting")
+            self._last_bias_safeguard = BiasSafeguardResult()
             self.self_test_client: SelfTestClient | None = None
             self.gain_client: GainControlClient | None = None
             self.gain_pending = False
@@ -592,6 +599,29 @@ if QtWidgets is not None:
             )
             self.self_test_banner.setVisible(False)
             wave_layout.addWidget(self.self_test_banner)
+
+            self.bias_alert_banner = QtWidgets.QFrame()
+            self.bias_alert_banner.setStyleSheet(
+                "QFrame { background:#7d1d2b; border:1px solid #ff6b6b; border-radius:4px; }"
+            )
+            bias_banner_layout = QtWidgets.QHBoxLayout(self.bias_alert_banner)
+            bias_banner_layout.setContentsMargins(10, 6, 10, 6)
+            bias_banner_layout.setSpacing(10)
+            self.bias_alert_label = QtWidgets.QLabel("")
+            self.bias_alert_label.setWordWrap(True)
+            self.bias_alert_label.setStyleSheet(
+                "color:white; font-weight:bold; background:transparent; border:none;"
+            )
+            self.bias_alert_fix_button = QtWidgets.QPushButton("一键移出异常路并应用")
+            self.bias_alert_fix_button.setStyleSheet(
+                "QPushButton { background:#f5b041; color:#1b1200; font-weight:bold; padding:4px 12px; border-radius:3px; }"
+                "QPushButton:disabled { background:#555b66; color:#b0b4bc; }"
+            )
+            self.bias_alert_fix_button.clicked.connect(self._apply_safe_bias_mask)
+            bias_banner_layout.addWidget(self.bias_alert_label, 1)
+            bias_banner_layout.addWidget(self.bias_alert_fix_button, 0)
+            self.bias_alert_banner.setVisible(False)
+            wave_layout.addWidget(self.bias_alert_banner)
 
             self.plots, self.curves = [], []
             plot_font = QtGui.QFont()
@@ -820,24 +850,37 @@ if QtWidgets is not None:
             self.live_contact_status.setWordWrap(True)
             layout.addWidget(self.live_contact_status)
 
-            self.live_contact_table = QtWidgets.QTableWidget(CHANNELS, 5)
+            self.live_contact_table = QtWidgets.QTableWidget(CHANNELS, 8)
             self.live_contact_table.setHorizontalHeaderLabels(
-                ["通道", "接触指标", "50 Hz (µV)", "近满量程", "信号状态"]
+                [
+                    "通道",
+                    "接触指标",
+                    "50 Hz (µV)",
+                    "近满量程",
+                    "信号状态",
+                    "漂移(mV/s)",
+                    "突跳/肌电",
+                    "接触告警",
+                ]
             )
             self.live_contact_table.verticalHeader().hide()
+            self.live_contact_table.verticalHeader().setDefaultSectionSize(32)
             self.live_contact_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
             self.live_contact_table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
-            self.live_contact_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+            header = self.live_contact_table.horizontalHeader()
+            for column in range(7):
+                header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeToContents)
+            header.setSectionResizeMode(7, QtWidgets.QHeaderView.Stretch)
             for channel in range(CHANNELS):
-                for column in range(5):
+                for column in range(8):
                     item = QtWidgets.QTableWidgetItem(f"CH{channel + 1}" if column == 0 else "—")
                     item.setTextAlignment(QtCore.Qt.AlignCenter)
                     self.live_contact_table.setItem(channel, column, item)
             layout.addWidget(self.live_contact_table, 1)
 
             explanation = QtWidgets.QLabel(
-                "最近 1 秒原始 EEG 去直流后取 50 Hz 峰值。指标 = 1 + 50 Hz 幅值（µV）÷ 50。"
-                "此指标无单位，会随现场工频干扰变化。要估算 kΩ 或检查疑似脱落，请用「主动测量」。"
+                "最近 1 秒原始 EEG 去直流后取 50 Hz 峰值，指标 = 1 + 50 Hz 幅值（µV）÷ 50；"
+                "同时被动诊断 DC 线性漂移、15–45 Hz 突跳 / 1–4 Hz 晃动及 55–95 Hz 肌电，并对仍在 BIAS 回路中的削顶/持续开路通道发出告警。要估算 kΩ 请用「主动测量」。"
             )
             explanation.setWordWrap(True)
             layout.addWidget(explanation)
@@ -851,6 +894,7 @@ if QtWidgets is not None:
 
         def _refresh_live_contact(self) -> None:
             snapshot = self.live_contact.snapshot()
+            self._last_live_contact_snapshot = snapshot
             status = {
                 "waiting": "等待原始 EEG 连续接入",
                 "collecting": f"正在收集连续样本 {snapshot.sample_count}/{snapshot.rate_hz}",
@@ -859,7 +903,15 @@ if QtWidgets is not None:
                 "diagnostic": "诊断期间暂停实时接触指标，恢复正常 EEG 后自动更新",
                 "config": "当前采样率或增益配置无效",
             }
-            self.live_contact_status.setText(status[snapshot.state])
+            status_text = status[snapshot.state]
+            if snapshot.state == "ready" and snapshot.channels:
+                warn_count = sum(1 for c in snapshot.channels if c.alert_level == "warn")
+                bad_count = sum(1 for c in snapshot.channels if c.alert_level == "bad")
+                if bad_count or warn_count:
+                    status_text += f" · 异常 {bad_count} 路 / 预警 {warn_count} 路"
+                else:
+                    status_text += " · 全部正常"
+            self.live_contact_status.setText(status_text)
             channel_states = {
                 "measured": "已计算",
                 "saturated": "削顶",
@@ -868,14 +920,73 @@ if QtWidgets is not None:
             }
             for row in range(CHANNELS):
                 metrics = snapshot.channels[row] if snapshot.channels else None
+                drift_text = (
+                    f"{metrics.drift_mv_s:.2f}"
+                    if metrics and metrics.drift_mv_s is not None
+                    else "—"
+                )
+                pop_emg_text = (
+                    f"{metrics.pop_peak_uv:.0f}/{metrics.emg_uv:.1f}"
+                    if metrics and metrics.pop_peak_uv is not None and metrics.emg_uv is not None
+                    else "—"
+                )
+                if not metrics or metrics.alert_level == "disabled":
+                    alert_text = "—"
+                    alert_bg = None
+                elif metrics.alert_level == "ok":
+                    alert_text = "正常"
+                    alert_bg = "#287a4d"
+                elif metrics.alert_level == "warn":
+                    alert_text = "、".join(metrics.alert_reasons) or "预警"
+                    alert_bg = "#9a7b16"
+                else:
+                    alert_text = "、".join(metrics.alert_reasons) or "异常"
+                    alert_bg = "#b23a48"
+
                 values = (
                     f"{metrics.index:.3f}" if metrics and metrics.index is not None else "—",
                     f"{metrics.amplitude_uv:.2f}" if metrics and metrics.amplitude_uv is not None else "—",
                     f"{metrics.saturated_fraction:.2%}" if metrics and metrics.saturated_fraction is not None else "—",
                     channel_states[metrics.state] if metrics else "—",
+                    drift_text,
+                    pop_emg_text,
+                    alert_text,
                 )
                 for column, value in enumerate(values, 1):
-                    self.live_contact_table.item(row, column).setText(value)
+                    item = self.live_contact_table.item(row, column)
+                    item.setText(value)
+                    if column == 4:
+                        if metrics and metrics.state in ("saturated", "flat"):
+                            item.setBackground(QtGui.QColor("#b23a48"))
+                            item.setForeground(QtGui.QColor("white"))
+                        else:
+                            item.setBackground(QtGui.QBrush())
+                            item.setForeground(QtGui.QBrush())
+                    elif column == 7:
+                        if alert_bg:
+                            item.setBackground(QtGui.QColor(alert_bg))
+                            item.setForeground(QtGui.QColor("white"))
+                        else:
+                            item.setBackground(QtGui.QBrush())
+                            item.setForeground(QtGui.QBrush())
+                if metrics and metrics.drift_mv_s is not None:
+                    detail_tip = (
+                        f"DC 线性漂移：{metrics.drift_mv_s:.2f} mV/s (R²={metrics.drift_r2 or 0.0:.2f})\n"
+                        f"低频晃动 (1–4 Hz)：{metrics.low_uv or 0.0:.1f} µV\n"
+                        f"接触突跳峰值 (15–45 Hz)：{metrics.pop_peak_uv or 0.0:.1f} µV\n"
+                        f"高频肌电 (55–95 Hz)：{metrics.emg_uv or 0.0:.2f} µV"
+                    )
+                    if metrics.bias_fault_reason:
+                        detail_tip += f"\nBIAS 防呆：{metrics.bias_fault_reason}"
+                    if metrics.pga_railed:
+                        detail_tip += "\n单臂 PGA 贴轨预警：请优先检查 BIAS / REF 接触与直流偏置"
+                elif metrics and metrics.bias_fault_reason:
+                    detail_tip = f"状态异常：{metrics.bias_fault_reason}"
+                else:
+                    detail_tip = ""
+                for column in (5, 6, 7):
+                    self.live_contact_table.item(row, column).setToolTip(detail_tip)
+            self._refresh_bias_safeguard()
 
         def _build_active_impedance_page(self) -> QtWidgets.QWidget:
             tab = QtWidgets.QWidget()
@@ -991,6 +1102,11 @@ if QtWidgets is not None:
             bias_layout.addWidget(self.bias_actual_label, 5, 0, 1, 4)
             bias_layout.addWidget(self.bias_draft_label, 6, 0, 1, 4)
             bias_layout.addWidget(self.bias_status, 7, 0, 1, 4)
+            self.bias_safeguard_hint = QtWidgets.QLabel("")
+            self.bias_safeguard_hint.setWordWrap(True)
+            self.bias_safeguard_hint.setStyleSheet("color:#ff6b6b; font-weight:bold;")
+            self.bias_safeguard_hint.setVisible(False)
+            bias_layout.addWidget(self.bias_safeguard_hint, 8, 0, 1, 4)
             layout.addWidget(bias_group)
             self._update_bias_controls()
             return tab
@@ -2257,9 +2373,98 @@ if QtWidgets is not None:
             )
             self.bias_status.setStyleSheet(f"color:{color}")
             self.bias_last_request_id = None
+            self._update_bias_controls()
             self._update_impedance_button()
             self._update_self_test_button()
             self._update_record_controls()
+
+        def _bias_apply_interlocks_clear(self) -> bool:
+            return (
+                self.connected
+                and self.peer_ip is not None
+                and self.has_valid_eeg
+                and self.bias_actual_mask is not None
+                and not self.bias_pending
+                and not self.gain_pending
+                and not self.acquisition_pending
+                and not self.signal_active
+                and not self.impedance_active
+                and not self.self_test_active
+                and not self.self_test_pending
+                and not self.restore_failed
+                and not self.tx_pending
+                and self.writer is None
+                and self.http_sender is None
+            )
+
+        def _refresh_bias_safeguard(self) -> None:
+            if not hasattr(self, "bias_alert_banner"):
+                return
+            safeguard = evaluate_bias_safeguard(
+                self.bias_actual_mask,
+                active_mask(self.model.config),
+                self._last_live_contact_snapshot,
+            )
+            self._last_bias_safeguard = safeguard
+            faulty_reasons = dict(safeguard.faulty_channels)
+            for channel, checkbox in enumerate(self.bias_checkboxes):
+                reason = faulty_reasons.get(channel)
+                if reason:
+                    checkbox.setToolTip(f"实时检测到异常（{reason}），建议移出 BIAS")
+                elif safeguard.railed_mask & (1 << channel):
+                    checkbox.setToolTip("疑似单臂 PGA 贴轨，请优先检查 BIAS / REF 接触")
+                else:
+                    checkbox.setToolTip("")
+            if not safeguard.contaminated and not safeguard.common_mode_warning:
+                self.bias_alert_banner.setVisible(False)
+                self.bias_safeguard_hint.setVisible(False)
+                return
+
+            red_style = "QFrame { background:#7d1d2b; border:1px solid #ff6b6b; border-radius:4px; }"
+            amber_style = "QFrame { background:#8a4b08; border:1px solid #f5b041; border-radius:4px; }"
+            if safeguard.common_mode_warning and (not safeguard.contaminated or safeguard.safe_mask == 0):
+                self.bias_alert_banner.setStyleSheet(amber_style)
+                self.bias_alert_label.setText(safeguard.common_mode_warning)
+                self.bias_alert_fix_button.setVisible(False)
+                self.bias_alert_fix_button.setEnabled(False)
+                self.bias_alert_banner.setVisible(True)
+                self.bias_safeguard_hint.setStyleSheet("color:#f5b041; font-weight:bold;")
+                self.bias_safeguard_hint.setText(safeguard.common_mode_warning)
+                self.bias_safeguard_hint.setVisible(True)
+                return
+
+            self.bias_alert_banner.setStyleSheet(red_style)
+            self.bias_alert_fix_button.setVisible(True)
+            can_apply = self._bias_apply_interlocks_clear() and safeguard.safe_mask != 0
+            blocked_by_rec = self.writer is not None or self.http_sender is not None
+            text = safeguard.summary
+            if safeguard.common_mode_warning and safeguard.safe_mask != 0:
+                text += "；另检测到共模贴轨，请同步检查 BIAS 贴合"
+            if safeguard.safe_mask != 0 and blocked_by_rec:
+                text += "（记录或 HTTP 推送进行中，请先停止后再一键移出）"
+            self.bias_alert_label.setText(text)
+            self.bias_alert_fix_button.setEnabled(can_apply)
+            self.bias_alert_fix_button.setText(
+                f"一键移出并应用 0x{safeguard.safe_mask:02X}"
+                if safeguard.safe_mask
+                else "无剩余可用 BIAS 通道"
+            )
+            self.bias_alert_banner.setVisible(True)
+            self.bias_safeguard_hint.setStyleSheet("color:#ff6b6b; font-weight:bold;")
+            self.bias_safeguard_hint.setText(text)
+            self.bias_safeguard_hint.setVisible(True)
+
+        def _apply_safe_bias_mask(self) -> None:
+            safeguard = self._last_bias_safeguard
+            if (
+                not safeguard.contaminated
+                or safeguard.safe_mask == 0
+                or not self._bias_apply_interlocks_clear()
+            ):
+                return
+            self._set_bias_draft_enabled(True)
+            self._set_bias_checkbox_mask(safeguard.safe_mask)
+            self._apply_bias_mask()
 
         def _update_bias_controls(self) -> None:
             if not hasattr(self, "bias_query_button"):
@@ -2287,6 +2492,7 @@ if QtWidgets is not None:
             for channel, checkbox in enumerate(self.bias_checkboxes):
                 checkbox.setEnabled(not self.bias_pending and self.bias_enabled_checkbox.isChecked()
                                     and bool(active_mask(self.model.config) & (1 << channel)))
+            self._refresh_bias_safeguard()
 
         def _refresh_quality_metrics(self) -> None:
             snapshot = self.quality_analyzer.snapshot()

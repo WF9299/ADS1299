@@ -36,6 +36,8 @@ static uint32_t s_health_last_isr_count, s_health_last_acquired_count;
 static uint32_t s_health_last_low_recovery, s_health_last_reinit_count;
 static int64_t clock_us, previous_timestamp, max_sample_interval;
 static uint32_t last_edge, hardware_edges, health_reads, health_resets;
+static uint32_t pending_notifications;
+static int drdy_level = 1;
 static uint32_t periodic_logs, first_logs, warnings, frames, pushed, restarts;
 static jmp_buf done;
 
@@ -53,13 +55,23 @@ static void host_log(const char *tag, const char *format, ...)
 #define ESP_LOGE host_log
 
 static int64_t esp_timer_get_time(void) {return clock_us;}
-static int gpio_get_level(int pin) {(void)pin; return 1;}
+static int gpio_get_level(int pin) {return pin==23 ? drdy_level : 1;}
 uint16_t eeg_acq_get_sample_rate(void) {return HOST_RATE;}
 static void vTaskDelay(unsigned ticks) {clock_us += ticks*1000;}
 static uint32_t ulTaskNotifyTake(int clear, unsigned wait)
 {
     (void)clear;
+    if (wait == 0U) {
+        uint32_t count = pending_notifications;
+        pending_notifications = 0;
+        return count;
+    }
     if (clock_us >= 21000000) longjmp(done, 1);
+    if (pending_notifications > 0U) {
+        uint32_t count = pending_notifications;
+        pending_notifications = 0;
+        return count;
+    }
     if (HOST_CASE == 3 && clock_us >= 2000000 && clock_us < 2060000) {
         clock_us += wait*1000;
         last_edge = (uint32_t)(clock_us/(1000000/HOST_RATE));
@@ -75,6 +87,18 @@ static uint32_t ulTaskNotifyTake(int clear, unsigned wait)
 esp_err_t ads1299_read_frame(ads1299_frame_t *frame)
 {
     frames++; clock_us+=30;
+    drdy_level = 1;
+    if ((HOST_CASE==4 || HOST_CASE==5) && frames==200) {
+        last_edge++;
+        s_drdy_isr_count++;
+        hardware_edges++;
+        pending_notifications++;
+        clock_us = (int64_t)last_edge * (1000000/HOST_RATE) + (HOST_CASE==4 ? 30 : 0);
+        drdy_level = (HOST_CASE==4) ? 1 : 0;
+        frame->status[0] = 0xC0;
+        for (unsigned ch=0; ch<8; ch++) frame->channel[ch] = 0x3FFFFF;
+        return ESP_OK;
+    }
     frame->status[0]=(HOST_CASE==1 && frames==200)?0:0xC0;
     for (unsigned ch=0; ch<8; ch++) frame->channel[ch]=(int32_t)(frames+ch);
     return HOST_CASE==2 && frames==200 ? ESP_FAIL : ESP_OK;
@@ -87,6 +111,7 @@ static void restart_ads_stream(const char *reason)
 static uint16_t ring_count_locked(void) {return 0;}
 static void ring_push(const eeg_acq_sample_t *sample)
 {
+    assert(sample->channel[0] != 0x3FFFFF);
     assert(sample->seq==pushed);
     if (pushed) {
         int64_t interval=(int64_t)sample->timestamp_us-previous_timestamp;
